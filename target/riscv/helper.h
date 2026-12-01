@@ -1136,6 +1136,7 @@ DEF_HELPER_6(vcompress_vm_w, void, ptr, ptr, ptr, ptr, env, i32)
 DEF_HELPER_6(vcompress_vm_d, void, ptr, ptr, ptr, ptr, env, i32)
 
 DEF_HELPER_4(vmvr_v, void, ptr, ptr, env, i32)
+DEF_HELPER_4(vmv_s_x, void, ptr, i64, env, i32)
 
 DEF_HELPER_5(vzext_vf2_h, void, ptr, ptr, ptr, env, i32)
 DEF_HELPER_5(vzext_vf2_w, void, ptr, ptr, ptr, env, i32)

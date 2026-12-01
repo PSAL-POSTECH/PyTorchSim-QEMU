@@ -25,6 +25,7 @@
 #include "signal-common.h"
 #include "elf.h"
 #include "semihosting/common-semi.h"
+#include "user/mmap.h"
 
 void cpu_loop(CPURISCVState *env)
 {
@@ -94,6 +95,47 @@ void cpu_loop(CPURISCVState *env)
     }
 }
 
+#define PYTORCHSIM_PAGE_USED (PAGE_READ | PAGE_WRITE | PAGE_EXEC)
+
+/* Map the scratchpad window zero-filled, skipping pages already placed. */
+static void pytorchsim_initialize_scratchpad(CPURISCVState *env)
+{
+    const PyTorchSimState *t = &env->pytorchsim;
+    const uint64_t pg = TARGET_PAGE_SIZE;
+    uint64_t lo = t->spad_base;
+    uint64_t hi = lo + (uint64_t)t->lanes * t->spad_lane_step;
+
+    if (!t->spad_lane_bytes) {
+        return;
+    }
+    if (lo & (pg - 1)) {
+        error_report("machine config: the scratchpad base 0x%" PRIx64
+                     " is not page aligned", lo);
+        exit(1);
+    }
+    hi = ROUND_UP(hi, pg);
+    for (uint64_t a = lo; a < hi; ) {
+        uint64_t run;
+
+        if (page_get_flags(a) & PYTORCHSIM_PAGE_USED) {
+            a += pg;
+            continue;
+        }
+        for (run = a + pg;
+             run < hi && !(page_get_flags(run) & PYTORCHSIM_PAGE_USED);
+             run += pg) {
+        }
+        if (target_mmap(a, run - a, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) !=
+            (abi_long)a) {
+            error_report("cannot map the scratchpad window 0x%" PRIx64
+                         "-0x%" PRIx64, a, run);
+            exit(1);
+        }
+        a = run;
+    }
+}
+
 void target_cpu_copy_regs(CPUArchState *env, target_pt_regs *regs)
 {
     CPUState *cpu = env_cpu(env);
@@ -101,6 +143,7 @@ void target_cpu_copy_regs(CPUArchState *env, target_pt_regs *regs)
     struct image_info *info = ts->info;
 
     pytorchsim_initialize_state(env, exec_path, info->load_bias);
+    pytorchsim_initialize_scratchpad(env);
 
     env->pc = regs->sepc;
     env->gpr[xSP] = regs->sp;

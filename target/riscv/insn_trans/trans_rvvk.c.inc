@@ -17,6 +17,8 @@
  * this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#define ZVK_EXT(s, ext) (!(s)->is_compute_kernel && (s)->cfg_ptr->ext_##ext)
+
 /*
  * Zvbc
  */
@@ -34,7 +36,7 @@
 static bool vclmul_vv_check(DisasContext *s, arg_rmrr *a)
 {
     return opivv_check(s, a) &&
-           s->cfg_ptr->ext_zvbc == true &&
+           ZVK_EXT(s, zvbc) &&
            s->sew == MO_64;
 }
 
@@ -54,7 +56,7 @@ GEN_VV_MASKED_TRANS(vclmulh_vv, vclmul_vv_check)
 static bool vclmul_vx_check(DisasContext *s, arg_rmrr *a)
 {
     return opivx_check(s, a) &&
-           s->cfg_ptr->ext_zvbc == true &&
+           ZVK_EXT(s, zvbc) &&
            s->sew == MO_64;
 }
 
@@ -115,13 +117,13 @@ GEN_VX_MASKED_TRANS(vclmulh_vx, vclmul_vx_check)
 static bool zvkb_vv_check(DisasContext *s, arg_rmrr *a)
 {
     return opivv_check(s, a) &&
-           (s->cfg_ptr->ext_zvbb == true || s->cfg_ptr->ext_zvkb == true);
+           (ZVK_EXT(s, zvbb) || ZVK_EXT(s, zvkb));
 }
 
 static bool zvkb_vx_check(DisasContext *s, arg_rmrr *a)
 {
     return opivx_check(s, a) &&
-           (s->cfg_ptr->ext_zvbb == true || s->cfg_ptr->ext_zvkb == true);
+           (ZVK_EXT(s, zvbb) || ZVK_EXT(s, zvkb));
 }
 
 /* vrol.v[vx] */
@@ -182,7 +184,7 @@ GEN_OPIVX_GVEC_TRANS_CHECK(vandn_vx, andcs, zvkb_vx_check)
 
 static bool zvbb_opiv_check(DisasContext *s, arg_rmr *a)
 {
-    return s->cfg_ptr->ext_zvbb == true &&
+    return ZVK_EXT(s, zvbb) &&
            require_rvv(s) &&
            vext_check_isa_ill(s) &&
            vext_check_ss(s, a->rd, a->rs2, a->vm);
@@ -190,7 +192,7 @@ static bool zvbb_opiv_check(DisasContext *s, arg_rmr *a)
 
 static bool zvkb_opiv_check(DisasContext *s, arg_rmr *a)
 {
-    return (s->cfg_ptr->ext_zvbb == true || s->cfg_ptr->ext_zvkb == true) &&
+    return (ZVK_EXT(s, zvbb) || ZVK_EXT(s, zvkb)) &&
            require_rvv(s) &&
            vext_check_isa_ill(s) &&
            vext_check_ss(s, a->rd, a->rs2, a->vm);
@@ -205,12 +207,12 @@ GEN_OPIV_TRANS(vcpop_v, zvbb_opiv_check)
 
 static bool vwsll_vv_check(DisasContext *s, arg_rmrr *a)
 {
-    return s->cfg_ptr->ext_zvbb && opivv_widen_check(s, a);
+    return ZVK_EXT(s, zvbb) && opivv_widen_check(s, a);
 }
 
 static bool vwsll_vx_check(DisasContext *s, arg_rmrr *a)
 {
-    return s->cfg_ptr->ext_zvbb && opivx_widen_check(s, a);
+    return ZVK_EXT(s, zvbb) && opivx_widen_check(s, a);
 }
 
 /* OPIVI without GVEC IR */
@@ -275,7 +277,7 @@ GEN_OPIVI_WIDEN_TRANS(vwsll_vi, IMM_ZX, vwsll_vx, vwsll_vx_check)
 static bool vaes_check_vv(DisasContext *s, arg_rmr *a)
 {
     int egw_bytes = ZVKNED_EGS << s->sew;
-    return s->cfg_ptr->ext_zvkned == true &&
+    return ZVK_EXT(s, zvkned) &&
            require_rvv(s) &&
            vext_check_isa_ill(s) &&
            MAXSZ(s) >= egw_bytes &&
@@ -295,7 +297,7 @@ static bool vaes_check_vs(DisasContext *s, arg_rmr *a)
     int egw_bytes = ZVKNED_EGS << s->sew;
     return vaes_check_overlap(s, a->rd, a->rs2) &&
            MAXSZ(s) >= egw_bytes &&
-           s->cfg_ptr->ext_zvkned == true &&
+           ZVK_EXT(s, zvkned) &&
            require_rvv(s) &&
            vext_check_isa_ill(s) &&
            require_align(a->rd, s->lmul) &&
@@ -350,7 +352,7 @@ GEN_V_UNMASKED_TRANS(vaesem_vs, vaes_check_vs, ZVKNED_EGS)
 static bool vaeskf1_check(DisasContext *s, arg_vaeskf1_vi *a)
 {
     int egw_bytes = ZVKNED_EGS << s->sew;
-    return s->cfg_ptr->ext_zvkned == true &&
+    return ZVK_EXT(s, zvkned) &&
            require_rvv(s) &&
            vext_check_isa_ill(s) &&
            MAXSZ(s) >= egw_bytes &&
@@ -362,7 +364,7 @@ static bool vaeskf1_check(DisasContext *s, arg_vaeskf1_vi *a)
 static bool vaeskf2_check(DisasContext *s, arg_vaeskf2_vi *a)
 {
     int egw_bytes = ZVKNED_EGS << s->sew;
-    return s->cfg_ptr->ext_zvkned == true &&
+    return ZVK_EXT(s, zvkned) &&
            require_rvv(s) &&
            vext_check_isa_ill(s) &&
            MAXSZ(s) >= egw_bytes &&
@@ -413,8 +415,8 @@ GEN_VI_UNMASKED_TRANS(vaeskf2_vi, vaeskf2_check, ZVKNED_EGS)
 
 static bool vsha_check_sew(DisasContext *s)
 {
-    return (s->cfg_ptr->ext_zvknha == true && s->sew == MO_32) ||
-           (s->cfg_ptr->ext_zvknhb == true &&
+    return (ZVK_EXT(s, zvknha) && s->sew == MO_32) ||
+           (ZVK_EXT(s, zvknhb) &&
             (s->sew == MO_32 || s->sew == MO_64));
 }
 
@@ -504,7 +506,7 @@ static inline bool vsm3_check(DisasContext *s, arg_rmrr *a)
 {
     int egw_bytes = ZVKSH_EGS << s->sew;
     int mult = 1 << MAX(s->lmul, 0);
-    return s->cfg_ptr->ext_zvksh == true &&
+    return ZVK_EXT(s, zvksh) &&
            require_rvv(s) &&
            vext_check_isa_ill(s) &&
            !is_overlapped(a->rd, mult, a->rs2, mult) &&
@@ -534,7 +536,7 @@ GEN_VI_UNMASKED_TRANS(vsm3c_vi, vsm3c_check, ZVKSH_EGS)
 static bool vgmul_check(DisasContext *s, arg_rmr *a)
 {
     int egw_bytes = ZVKG_EGS << s->sew;
-    return s->cfg_ptr->ext_zvkg == true &&
+    return ZVK_EXT(s, zvkg) &&
            vext_check_isa_ill(s) &&
            require_rvv(s) &&
            MAXSZ(s) >= egw_bytes &&
@@ -547,7 +549,7 @@ GEN_V_UNMASKED_TRANS(vgmul_vv, vgmul_check, ZVKG_EGS)
 static bool vghsh_check(DisasContext *s, arg_rmrr *a)
 {
     int egw_bytes = ZVKG_EGS << s->sew;
-    return s->cfg_ptr->ext_zvkg == true &&
+    return ZVK_EXT(s, zvkg) &&
            opivv_check(s, a) &&
            MAXSZ(s) >= egw_bytes &&
            s->sew == MO_32;
@@ -564,7 +566,7 @@ GEN_VV_UNMASKED_TRANS(vghsh_vv, vghsh_check, ZVKG_EGS)
 static bool zvksed_check(DisasContext *s)
 {
     int egw_bytes = ZVKSED_EGS << s->sew;
-    return s->cfg_ptr->ext_zvksed == true &&
+    return ZVK_EXT(s, zvksed) &&
            require_rvv(s) &&
            vext_check_isa_ill(s) &&
            MAXSZ(s) >= egw_bytes &&

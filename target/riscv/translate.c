@@ -100,6 +100,8 @@ typedef struct DisasContext {
     bool cfg_vta_all_1s;
     bool vstart_eq_zero;
     bool vl_eq_vlmax;
+    bool is_compute_kernel;
+    bool multi_lane;
     CPUState *cs;
     TCGv zero;
     /* actual address width */
@@ -1300,6 +1302,12 @@ static void riscv_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     ctx->cfg_vta_all_1s = cpu->cfg.rvv_ta_all_1s;
     ctx->vstart_eq_zero = FIELD_EX32(tb_flags, TB_FLAGS, VSTART_EQ_ZERO);
     ctx->vl_eq_vlmax = FIELD_EX32(tb_flags, TB_FLAGS, VL_EQ_VLMAX);
+    ctx->is_compute_kernel =
+        pytorchsim_is_compute_kernel_pc(&env->pytorchsim, ctx->base.pc_first);
+    ctx->multi_lane = env->pytorchsim.lanes > 1;
+    if (ctx->is_compute_kernel) {
+        ctx->vl_eq_vlmax = false;
+    }
     ctx->misa_mxl_max = mcc->def->misa_mxl_max;
     ctx->xl = FIELD_EX32(tb_flags, TB_FLAGS, XL);
     ctx->address_xl = FIELD_EX32(tb_flags, TB_FLAGS, AXL);
@@ -1363,6 +1371,12 @@ static void riscv_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
                       tcg_constant_i32(RISCV_EXCP_SW_CHECK));
         tcg_ctx->emit_before_op = NULL;
         ctx->base.is_jmp = DISAS_NORETURN;
+    }
+
+    if (ctx->base.is_jmp == DISAS_NEXT &&
+        pytorchsim_is_compute_kernel_pc(&env->pytorchsim, ctx->base.pc_next) !=
+        ctx->is_compute_kernel) {
+        ctx->base.is_jmp = DISAS_TOO_MANY;
     }
 
     /* Only the first insn within a TB is allowed to cross a page boundary. */

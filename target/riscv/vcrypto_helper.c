@@ -28,6 +28,7 @@
 #include "exec/memop.h"
 #include "exec/helper-proto.h"
 #include "internals.h"
+#define VEXT_ONE_LANE
 #include "vector_internals.h"
 
 static uint64_t clmul64(uint64_t y, uint64_t x)

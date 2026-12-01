@@ -24,6 +24,9 @@
 #include "accel/tcg/cpu-ldst.h"
 #include "accel/tcg/probe.h"
 #include "exec/page-protection.h"
+#ifdef CONFIG_USER_ONLY
+#include "user/page-protection.h"
+#endif
 #include "exec/helper-proto.h"
 #include "exec/tlb-flags.h"
 #include "exec/target_page.h"
@@ -32,6 +35,44 @@
 #include "internals.h"
 #include "vector_internals.h"
 #include <math.h>
+
+#ifdef CONFIG_USER_ONLY
+static __thread struct { vaddr lo, hi; } pytorchsim_plain[2];
+#define PYTORCHSIM_PLAIN_FORGET()                                             \
+    (memset(pytorchsim_plain, 0, sizeof(pytorchsim_plain)))
+#else
+#define PYTORCHSIM_PLAIN_FORGET() ((void)0)
+#endif
+
+typedef uint8_t pytorchsim_v1 __attribute__((vector_size(16)));
+typedef uint16_t pytorchsim_v2 __attribute__((vector_size(16)));
+typedef uint32_t pytorchsim_v4 __attribute__((vector_size(16)));
+typedef uint64_t pytorchsim_v8 __attribute__((vector_size(16)));
+#define PYTORCHSIM_ET_1 uint8_t
+#define PYTORCHSIM_ET_2 uint16_t
+#define PYTORCHSIM_ET_4 uint32_t
+#define PYTORCHSIM_ET_8 uint64_t
+
+#define PYTORCHSIM_ROW_OP(ESZ, OP, d, s1, s2, n, S1V)                         \
+    do {                                                                      \
+        uint32_t j_ = 0;                                                      \
+        for (; j_ + 16 <= (n); j_ += 16) {                                    \
+            pytorchsim_v##ESZ a_, b_;                                         \
+            memcpy(&a_, (uint8_t *)(s2) + j_, 16);                            \
+            S1V(b_, s1, j_, 16);                                              \
+            a_ = OP(a_, b_);                                                  \
+            memcpy((uint8_t *)(d) + j_, &a_, 16);                             \
+        }                                                                     \
+        for (; j_ < (n); j_ += ESZ) {                                         \
+            PYTORCHSIM_ET_##ESZ a_, b_;                                       \
+            memcpy(&a_, (uint8_t *)(s2) + j_, ESZ);                           \
+            S1V(b_, s1, j_, ESZ);                                             \
+            a_ = OP(a_, b_);                                                  \
+            memcpy((uint8_t *)(d) + j_, &a_, ESZ);                            \
+        }                                                                     \
+    } while (0)
+#define PYTORCHSIM_S1V(b, s1, j, w) memcpy(&(b), (uint8_t *)(s1) + (j), w)
+#define PYTORCHSIM_S1X(b, s1, j, w) ((b) = (typeof(b)){ 0 } + (s1))
 
 target_ulong HELPER(vsetvl)(CPURISCVState *env, target_ulong s1,
                             target_ulong s2, target_ulong x0)
@@ -193,9 +234,9 @@ void NAME##_host(void *vd, uint32_t idx, void *host)        \
 }
 
 GEN_VEXT_LD_ELEM(lde_b, uint8_t,  H1, ldub)
-GEN_VEXT_LD_ELEM(lde_h, uint16_t, H2, lduw)
-GEN_VEXT_LD_ELEM(lde_w, uint32_t, H4, ldl)
-GEN_VEXT_LD_ELEM(lde_d, uint64_t, H8, ldq)
+GEN_VEXT_LD_ELEM(lde_h, uint16_t, H2, lduw_le)
+GEN_VEXT_LD_ELEM(lde_w, uint32_t, H4, ldl_le)
+GEN_VEXT_LD_ELEM(lde_d, uint64_t, H8, ldq_le)
 
 #define GEN_VEXT_ST_ELEM(NAME, ETYPE, H, STSUF)             \
 static inline QEMU_ALWAYS_INLINE                            \
@@ -214,9 +255,9 @@ void NAME##_host(void *vd, uint32_t idx, void *host)        \
 }
 
 GEN_VEXT_ST_ELEM(ste_b, uint8_t,  H1, stb)
-GEN_VEXT_ST_ELEM(ste_h, uint16_t, H2, stw)
-GEN_VEXT_ST_ELEM(ste_w, uint32_t, H4, stl)
-GEN_VEXT_ST_ELEM(ste_d, uint64_t, H8, stq)
+GEN_VEXT_ST_ELEM(ste_h, uint16_t, H2, stw_le)
+GEN_VEXT_ST_ELEM(ste_w, uint32_t, H4, stl_le)
+GEN_VEXT_ST_ELEM(ste_d, uint64_t, H8, stq_le)
 
 static inline QEMU_ALWAYS_INLINE void
 vext_continuous_ldst_tlb(CPURISCVState *env, vext_ldst_elem_fn_tlb *ldst_tlb,
@@ -230,6 +271,7 @@ vext_continuous_ldst_tlb(CPURISCVState *env, vext_ldst_elem_fn_tlb *ldst_tlb,
     }
 }
 
+/* On a little-endian host a register holds its elements as memory does. */
 static inline QEMU_ALWAYS_INLINE void
 vext_continuous_ldst_host(CPURISCVState *env, vext_ldst_elem_fn_host *ldst_host,
                         void *vd, uint32_t evl, uint32_t reg_start, void *host,
@@ -240,7 +282,7 @@ vext_continuous_ldst_host(CPURISCVState *env, vext_ldst_elem_fn_host *ldst_host,
         ldst_host(vd, reg_start, host);
     }
 #else
-    if (esz == 1) {
+    {
         uint32_t byte_offset = reg_start * esz;
         uint32_t size = (evl - reg_start) * esz;
 
@@ -248,10 +290,6 @@ vext_continuous_ldst_host(CPURISCVState *env, vext_ldst_elem_fn_host *ldst_host,
             memcpy(vd + byte_offset, host, size);
         } else {
             memcpy(host, vd + byte_offset, size);
-        }
-    } else {
-        for (; reg_start < evl; reg_start++, host += esz) {
-            ldst_host(vd, reg_start, host);
         }
     }
 #endif
@@ -274,82 +312,441 @@ static void vext_set_tail_elems_1s(target_ulong vl, void *vd,
     }
 }
 
+typedef struct PyTorchSimAddr {
+    uint64_t lo, hi;
+    uint64_t step;
+    bool check;
+} PyTorchSimAddr;
+
+/*
+ * Lane 0's window and the lane step, once per instruction.
+ */
+static inline PyTorchSimAddr pytorchsim_ldst_begin(CPURISCVState *env,
+                                                   uint32_t desc,
+                                                   target_ulong base,
+                                                   bool low_exempt)
+{
+    PyTorchSimAddr t = { 0, 0, 0, false };
+
+    if (!vext_lanes(desc) ||
+        (low_exempt && base < PYTORCHSIM_NO_LANE_OFFSET_BELOW)) {
+        return t;
+    }
+    t.check = true;
+    t.step = env->pytorchsim.spad_lane_step;
+    t.lo = env->pytorchsim.spad_base;
+    t.hi = env->pytorchsim.spad_base + env->pytorchsim.spad_lane_bytes;
+    return t;
+}
+
+static inline void pytorchsim_ldst_next(PyTorchSimAddr *t, target_ulong *base)
+{
+    *base += t->step;
+    t->hi += t->step;
+}
+
+/*
+ * Spike VI_LD and VI_ST: lanes after the first start from element 0.
+ */
+static inline void pytorchsim_ldst_vstart(CPURISCVState *env, uint32_t lane)
+{
+    if (lane > 0) {
+        env->vstart = 0;
+    }
+}
+
+/* Whether adjust_addr leaves every address as it is (no pointer masking). */
+static inline bool pytorchsim_no_pm(CPURISCVState *env)
+{
+    return riscv_cpu_mxl(env) == MXL_RV32 ||
+           riscv_pm_get_pmm(env) == PMM_FIELD_DISABLED;
+}
+
+static inline void pytorchsim_spad_check(const PyTorchSimAddr *t, uint64_t addr)
+{
+    if (t->check && (addr < t->lo || addr >= t->hi)) {
+        fprintf(stderr,
+                "vector access outside the lane's scratchpad: 0x%" PRIx64 "\n",
+                addr);
+        exit(PYTORCHSIM_EXIT_INVALID_SPAD);
+    }
+}
+
+#ifdef CONFIG_USER_ONLY
+/*
+ * Whether [addr, addr + size) is plain memory for the access, cached.
+ */
+static bool pytorchsim_plain_lookup(vaddr addr, vaddr last, bool is_load)
+{
+    static const vaddr windows[] = { 64u << 20, 1u << 20 };
+    int flag = is_load ? PAGE_READ : PAGE_WRITE;
+    typeof(pytorchsim_plain[0]) *w = &pytorchsim_plain[!is_load];
+    vaddr lo, hi;
+
+    for (int i = 0; i < ARRAY_SIZE(windows); i++) {
+        lo = addr & ~(windows[i] - 1);
+        hi = lo + windows[i];
+        if (last < hi && guest_addr_valid_untagged(hi - 1) &&
+            page_check_range(lo, hi - lo, flag)) {
+            w->lo = lo;
+            w->hi = hi;
+            return true;
+        }
+    }
+    if (page_check_range(addr, last - addr + 1, flag)) {
+        w->lo = addr;
+        w->hi = last + 1;
+        return true;
+    }
+    return false;
+}
+
+/*
+ * g2h without the per-call untagged_addr hook lookup.
+ */
+static inline bool pytorchsim_untagged(CPURISCVState *env)
+{
+    return !env_cpu(env)->cc->tcg_ops->untagged_addr;
+}
+
+/* memcpy of n bytes in 16-byte pieces the compiler inlines, then the rest. */
+static inline QEMU_ALWAYS_INLINE void
+pytorchsim_copy(void *d, const void *s, uint32_t n)
+{
+    uint32_t j = 0;
+
+    for (; j + 16 <= n; j += 16) {
+        memcpy((uint8_t *)d + j, (const uint8_t *)s + j, 16);
+    }
+    if (j < n) {
+        memcpy((uint8_t *)d + j, (const uint8_t *)s + j, n - j);
+    }
+}
+
+/* Inline: the strided and indexed accesses ask it per element. */
+static inline QEMU_ALWAYS_INLINE bool
+pytorchsim_plain_access(CPURISCVState *env, vaddr addr, uint32_t size,
+                        bool is_load)
+{
+    vaddr last = addr + size - 1;
+    typeof(pytorchsim_plain[0]) *w = &pytorchsim_plain[!is_load];
+
+#ifdef CONFIG_PLUGIN
+    if (env_cpu(env)->neg.plugin_mem_cbs) {
+        return false;
+    }
+#endif
+    if (!size || last < addr || !guest_addr_valid_untagged(last)) {
+        return false;
+    }
+    if (addr >= w->lo && last < w->hi) {
+        return true;
+    }
+    return pytorchsim_plain_lookup(addr, last, is_load);
+}
+#endif
+
 /*
  * stride: access vector element from strided memory
  */
-static void
-vext_ldst_stride(void *vd, void *v0, target_ulong base, target_ulong stride,
-                 CPURISCVState *env, uint32_t desc, uint32_t vm,
-                 vext_ldst_elem_fn_tlb *ldst_elem, uint32_t log2_esz,
-                 uintptr_t ra)
+typedef target_ulong vext_get_index_addr(target_ulong base,
+        uint32_t idx, void *vs2);
+
+#define GEN_VEXT_GET_INDEX_ADDR(NAME, ETYPE, H)        \
+static target_ulong NAME(target_ulong base,            \
+                         uint32_t idx, void *vs2)      \
+{                                                      \
+    return (base + *((ETYPE *)vs2 + H(idx)));          \
+}
+
+GEN_VEXT_GET_INDEX_ADDR(idx_b, uint8_t,  H1)
+GEN_VEXT_GET_INDEX_ADDR(idx_h, uint16_t, H2)
+GEN_VEXT_GET_INDEX_ADDR(idx_w, uint32_t, H4)
+GEN_VEXT_GET_INDEX_ADDR(idx_d, uint64_t, H8)
+
+#ifdef CONFIG_USER_ONLY
+/*
+ * Lowest and highest element start of a lane's strided or indexed access.
+ */
+static inline QEMU_ALWAYS_INLINE bool
+pytorchsim_rows_span(target_ulong base, target_ulong stride, void *vs2,
+                     vext_get_index_addr *get_index_addr, uint32_t vl,
+                     target_ulong *first, target_ulong *last)
+{
+    if (vs2) {
+        target_ulong lo = get_index_addr(base, 0, vs2), hi = lo;
+
+        for (uint32_t i = 1; i < vl; i++) {
+            target_ulong a = get_index_addr(base, i, vs2);
+            lo = a < lo ? a : lo;
+            hi = a > hi ? a : hi;
+        }
+        *first = lo;
+        *last = hi;
+        return true;
+    } else {
+        bool neg = (int64_t)stride < 0;
+        uint64_t mag = neg ? -(uint64_t)stride : stride, span;
+
+        if (__builtin_mul_overflow(mag, (uint64_t)(vl - 1), &span)) {
+            return false;
+        }
+        *first = neg ? base - span : base;
+        *last = neg ? base : base + span;
+        return neg ? *first <= base : *last >= base;
+    }
+}
+
+/*
+ * Whole-row data step of an unmasked strided or indexed access.
+ */
+static inline QEMU_ALWAYS_INLINE void
+pytorchsim_rows_ldst(CPURISCVState *env, void *vd, target_ulong base,
+                     target_ulong stride, void *vs2, bool indexed,
+                     vext_get_index_addr *get_index_addr, uint32_t desc,
+                     PyTorchSimAddr ta,
+                     vext_ldst_elem_fn_tlb *ldst_elem,
+                     vext_ldst_elem_fn_host *ldst_host, uint32_t log2_esz,
+                     uintptr_t ra, bool is_load)
+{
+    uint32_t esz = 1 << log2_esz, vl = env->vl;
+    uint32_t lanes = vext_nlanes(env, desc);
+    uint64_t spad_end = ta.lo + (uint64_t)lanes * ta.step;
+    bool spad_plain = ta.check && (uint64_t)lanes * ta.step <= UINT32_MAX &&
+                      pytorchsim_plain_access(env, ta.lo, lanes * ta.step,
+                                              is_load);
+    bool by_span = true;
+
+    if (indexed && is_load) {
+        int32_t lmul = vext_lmul(desc);
+        int32_t log2_isz = get_index_addr == idx_b ? 0 :
+                           get_index_addr == idx_h ? 1 :
+                           get_index_addr == idx_w ? 2 : 3;
+        int32_t imul = log2_isz - (int32_t)log2_esz + lmul;
+        uintptr_t vlenb = env->pytorchsim.vlenb;
+        uintptr_t dbytes = vlenb << MAX(lmul, 0);
+        uintptr_t ibytes = vlenb << MAX(imul, 0);
+
+        by_span = (uintptr_t)vd >= (uintptr_t)vs2 + ibytes ||
+                  (uintptr_t)vs2 >= (uintptr_t)vd + dbytes;
+    }
+
+    VEXT_FOR_LANES_NOVS(l, env, desc, vd, vs2) {
+        target_ulong first, last;
+
+        if (by_span &&
+            pytorchsim_rows_span(base, stride, indexed ? vs2 : NULL,
+                                 get_index_addr, vl, &first, &last) &&
+            (!ta.check || (first >= ta.lo && last < ta.hi)) &&
+            last - first < (1u << 26) &&
+            ((spad_plain && last + esz <= spad_end) ||
+             pytorchsim_plain_access(env, first, last - first + esz,
+                                     is_load))) {
+            if (indexed) {
+                for (uint32_t i = 0; i < vl; i++) {
+                    ldst_host(vd, i,
+                              g2h_untagged(get_index_addr(base, i, vs2)));
+                }
+            } else {
+                uint8_t *host = g2h_untagged(base);
+
+                for (uint32_t i = 0; i < vl; i++) {
+                    ldst_host(vd, i, host + (intptr_t)stride * i);
+                }
+            }
+        } else {
+            for (uint32_t i = 0; i < vl; i++) {
+                target_ulong addr = indexed ? get_index_addr(base, i, vs2)
+                                            : base + stride * i;
+                pytorchsim_spad_check(&ta, addr);
+                if (pytorchsim_plain_access(env, addr, esz, is_load)) {
+                    ldst_host(vd, i, g2h_untagged(addr));
+                } else {
+                    env->vstart = i;
+                    ldst_elem(env, addr, i, vd, ra);
+                }
+            }
+        }
+        pytorchsim_ldst_next(&ta, &base);
+    }
+    env->vstart = 0;
+}
+#endif
+
+typedef void vext_ldst_rows_fn(CPURISCVState *env, void *vd, target_ulong base,
+                               target_ulong stride, void *vs2, uint32_t desc,
+                               PyTorchSimAddr ta, uintptr_t ra);
+#ifdef CONFIG_USER_ONLY
+#define GEN_VEXT_LDST_ROWS(NAME, INDEXED, INDEX_FN, FN, ETYPE, IS_LOAD)       \
+static void __attribute__((noinline))                                         \
+glue(NAME, _rows)(CPURISCVState *env, void *vd, target_ulong base,            \
+                  target_ulong stride, void *vs2, uint32_t desc,              \
+                  PyTorchSimAddr ta, uintptr_t ra)                            \
+{                                                                             \
+    pytorchsim_rows_ldst(env, vd, base, stride, vs2, INDEXED, INDEX_FN, desc,  \
+                         ta, FN##_tlb, FN##_host, ctzl(sizeof(ETYPE)), ra,    \
+                         IS_LOAD);                                            \
+}
+#define VEXT_LDST_ROWS(NAME) glue(NAME, _rows)
+#else
+#define GEN_VEXT_LDST_ROWS(NAME, INDEXED, INDEX_FN, FN, ETYPE, IS_LOAD)
+#define VEXT_LDST_ROWS(NAME) NULL
+#endif
+
+/*
+ * The strided and indexed driver: lane window, plain-memory cache, data step.
+ */
+static inline QEMU_ALWAYS_INLINE void
+vext_ldst_lanes(void *vd, void *v0, target_ulong base, target_ulong stride,
+                void *vs2, bool indexed, vext_get_index_addr *get_index_addr,
+                CPURISCVState *env, uint32_t desc, uint32_t vm,
+                vext_ldst_elem_fn_tlb *ldst_elem,
+                vext_ldst_elem_fn_host *ldst_host, vext_ldst_rows_fn *rows,
+                uint32_t log2_esz, uintptr_t ra, bool is_load)
 {
     uint32_t i, k;
     uint32_t nf = vext_nf(desc);
     uint32_t max_elems = vext_max_elems(desc, log2_esz);
     uint32_t esz = 1 << log2_esz;
     uint32_t vma = vext_vma(desc);
+    uint32_t vl = env->vl;
+    PyTorchSimAddr ta = pytorchsim_ldst_begin(env, desc, base, is_load);
+    bool no_pm = pytorchsim_no_pm(env);
+#ifdef CONFIG_USER_ONLY
+    bool host_ok = no_pm && pytorchsim_untagged(env);
+#endif
 
-    VSTART_CHECK_EARLY_EXIT(env, env->vl);
+    PYTORCHSIM_PLAIN_FORGET();
+#ifdef CONFIG_USER_ONLY
+    if (rows && !HOST_BIG_ENDIAN && vm && nf == 1 && !vext_vta(desc) &&
+        env->vstart == 0 && vl > 0 && host_ok) {
+        rows(env, vd, base, stride, vs2, desc, ta, ra);
+        return;
+    }
+#endif
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs2) {
+        void *host = NULL;
+        int flags = TLB_INVALID_MASK;
 
-    for (i = env->vstart; i < env->vl; env->vstart = ++i) {
-        k = 0;
-        while (k < nf) {
-            if (!vm && !vext_elem_mask(v0, i)) {
-                /* set masked-off elements to 1s */
-                vext_set_elems_1s(vd, vma, (i + k * max_elems) * esz,
-                                  (i + k * max_elems + 1) * esz);
-                k++;
-                continue;
+        pytorchsim_ldst_vstart(env, l);
+        if (env->vstart < vl && !indexed && nf == 1 && stride == esz) {
+            target_ulong first = base + ((target_ulong)env->vstart << log2_esz);
+            target_ulong last = base + ((target_ulong)(vl - 1) << log2_esz);
+
+            if ((first & TARGET_PAGE_MASK) ==
+                ((last + esz - 1) & TARGET_PAGE_MASK) &&
+                (!ta.check || (first >= ta.lo && last < ta.hi))) {
+                flags = probe_access_flags(env, adjust_addr(env, first),
+                                           last + esz - first,
+                                           is_load ? MMU_DATA_LOAD
+                                                   : MMU_DATA_STORE,
+                                           riscv_env_mmu_index(env, false),
+                                           true, &host, ra);
             }
-            target_ulong addr = base + stride * i + (k << log2_esz);
-            ldst_elem(env, adjust_addr(env, addr), i + k * max_elems, vd, ra);
-            k++;
         }
+        if (flags == 0 && host) {
+            for (i = env->vstart; i < vl; i++) {
+                if (!vm && !vext_elem_mask(v0, i)) {
+                    vext_set_elems_1s(vd, vma, i * esz, (i + 1) * esz);
+                    continue;
+                }
+                ldst_host(vd, i, host + ((i - env->vstart) << log2_esz));
+            }
+            vext_set_tail_elems_1s(vl, vd, desc, nf, esz, max_elems);
+        } else if (env->vstart < vl) {
+            for (i = env->vstart; i < vl; i++) {
+                k = 0;
+                while (k < nf) {
+                    if (!vm && !vext_elem_mask(v0, i)) {
+                        /* set masked-off elements to 1s */
+                        vext_set_elems_1s(vd, vma, (i + k * max_elems) * esz,
+                                          (i + k * max_elems + 1) * esz);
+                        k++;
+                        continue;
+                    }
+                    target_ulong addr = (indexed ? get_index_addr(base, i, vs2)
+                                                 : base + stride * i) +
+                                        (k << log2_esz);
+                    pytorchsim_spad_check(&ta, addr);
+#ifdef CONFIG_USER_ONLY
+                    if (host_ok &&
+                        pytorchsim_plain_access(env, addr, esz, is_load)) {
+                        ldst_host(vd, i + k * max_elems, g2h_untagged(addr));
+                    } else
+#endif
+                    {
+                        env->vstart = i;
+                        ldst_elem(env, no_pm ? addr : adjust_addr(env, addr),
+                                  i + k * max_elems, vd, ra);
+                    }
+                    k++;
+                }
+            }
+            vext_set_tail_elems_1s(vl, vd, desc, nf, esz, max_elems);
+        }
+        pytorchsim_ldst_next(&ta, &base);
     }
     env->vstart = 0;
+}
 
-    vext_set_tail_elems_1s(env->vl, vd, desc, nf, esz, max_elems);
+static inline QEMU_ALWAYS_INLINE void
+vext_ldst_stride_host(void *vd, void *v0, target_ulong base,
+                      target_ulong stride, CPURISCVState *env, uint32_t desc,
+                      uint32_t vm, vext_ldst_elem_fn_tlb *ldst_elem,
+                      vext_ldst_elem_fn_host *ldst_host,
+                      vext_ldst_rows_fn *rows, uint32_t log2_esz,
+                      uintptr_t ra, bool is_load)
+{
+    vext_ldst_lanes(vd, v0, base, stride, NULL, false, NULL, env, desc, vm,
+                    ldst_elem, ldst_host, rows, log2_esz, ra, is_load);
 }
 
 #define GEN_VEXT_LD_STRIDE(NAME, ETYPE, LOAD_FN)                        \
+GEN_VEXT_LDST_ROWS(NAME, false, NULL, LOAD_FN, ETYPE, true)             \
 void HELPER(NAME)(void *vd, void * v0, target_ulong base,               \
                   target_ulong stride, CPURISCVState *env,              \
                   uint32_t desc)                                        \
 {                                                                       \
     uint32_t vm = vext_vm(desc);                                        \
-    vext_ldst_stride(vd, v0, base, stride, env, desc, vm, LOAD_FN,      \
-                     ctzl(sizeof(ETYPE)), GETPC());                     \
+    vext_ldst_stride_host(vd, v0, base, stride, env, desc, vm,          \
+                          LOAD_FN##_tlb, LOAD_FN##_host,                \
+                          VEXT_LDST_ROWS(NAME), ctzl(sizeof(ETYPE)),    \
+                          GETPC(), true);                               \
 }
 
-GEN_VEXT_LD_STRIDE(vlse8_v,  int8_t,  lde_b_tlb)
-GEN_VEXT_LD_STRIDE(vlse16_v, int16_t, lde_h_tlb)
-GEN_VEXT_LD_STRIDE(vlse32_v, int32_t, lde_w_tlb)
-GEN_VEXT_LD_STRIDE(vlse64_v, int64_t, lde_d_tlb)
+GEN_VEXT_LD_STRIDE(vlse8_v,  int8_t,  lde_b)
+GEN_VEXT_LD_STRIDE(vlse16_v, int16_t, lde_h)
+GEN_VEXT_LD_STRIDE(vlse32_v, int32_t, lde_w)
+GEN_VEXT_LD_STRIDE(vlse64_v, int64_t, lde_d)
 
 #define GEN_VEXT_ST_STRIDE(NAME, ETYPE, STORE_FN)                       \
+GEN_VEXT_LDST_ROWS(NAME, false, NULL, STORE_FN, ETYPE, false)           \
 void HELPER(NAME)(void *vd, void *v0, target_ulong base,                \
                   target_ulong stride, CPURISCVState *env,              \
                   uint32_t desc)                                        \
 {                                                                       \
     uint32_t vm = vext_vm(desc);                                        \
-    vext_ldst_stride(vd, v0, base, stride, env, desc, vm, STORE_FN,     \
-                     ctzl(sizeof(ETYPE)), GETPC());                     \
+    vext_ldst_stride_host(vd, v0, base, stride, env, desc, vm,          \
+                          STORE_FN##_tlb, STORE_FN##_host,              \
+                          VEXT_LDST_ROWS(NAME), ctzl(sizeof(ETYPE)),    \
+                          GETPC(), false);                              \
 }
 
-GEN_VEXT_ST_STRIDE(vsse8_v,  int8_t,  ste_b_tlb)
-GEN_VEXT_ST_STRIDE(vsse16_v, int16_t, ste_h_tlb)
-GEN_VEXT_ST_STRIDE(vsse32_v, int32_t, ste_w_tlb)
-GEN_VEXT_ST_STRIDE(vsse64_v, int64_t, ste_d_tlb)
+GEN_VEXT_ST_STRIDE(vsse8_v,  int8_t,  ste_b)
+GEN_VEXT_ST_STRIDE(vsse16_v, int16_t, ste_h)
+GEN_VEXT_ST_STRIDE(vsse32_v, int32_t, ste_w)
+GEN_VEXT_ST_STRIDE(vsse64_v, int64_t, ste_d)
 
 /*
  * unit-stride: access elements stored contiguously in memory
  */
 
 /* unmasked unit-stride load and store operation */
+
 static inline QEMU_ALWAYS_INLINE void
 vext_page_ldst_us(CPURISCVState *env, void *vd, target_ulong addr,
                   uint32_t elems, uint32_t nf, uint32_t max_elems,
-                  uint32_t log2_esz, bool is_load, int mmu_index,
+                  uint32_t log2_esz, bool is_load,
                   vext_ldst_elem_fn_tlb *ldst_tlb,
                   vext_ldst_elem_fn_host *ldst_host, uintptr_t ra)
 {
@@ -361,8 +758,14 @@ vext_page_ldst_us(CPURISCVState *env, void *vd, target_ulong addr,
     MMUAccessType access_type = is_load ? MMU_DATA_LOAD : MMU_DATA_STORE;
 
     /* Check page permission/pmp/watchpoint/etc. */
-    probe_pages(env, addr, size, ra, access_type, mmu_index, &host, &flags,
-                true);
+#ifdef CONFIG_USER_ONLY
+    if (pytorchsim_plain_access(env, adjust_addr(env, addr), size, is_load)) {
+        host = g2h(env_cpu(env), adjust_addr(env, addr));
+        flags = 0;
+    } else
+#endif
+    probe_pages(env, addr, size, ra, access_type,
+                riscv_env_mmu_index(env, false), &host, &flags, true);
 
     if (flags == 0) {
         if (nf == 1) {
@@ -398,11 +801,44 @@ vext_page_ldst_us(CPURISCVState *env, void *vd, target_ulong addr,
     }
 }
 
+#ifdef CONFIG_USER_ONLY
+/*
+ * Whether the whole-row data step does what each lane's element path does.
+ */
+static inline bool pytorchsim_bulk_ok(CPURISCVState *env,
+                                         const PyTorchSimAddr *ta,
+                                         target_ulong base, uint32_t desc,
+                                         uint32_t size, uint32_t esz,
+                                         bool is_load)
+{
+    uint32_t lanes = vext_nlanes(env, desc);
+    uint64_t all;
+
+    if (!pytorchsim_no_pm(env) || !pytorchsim_untagged(env)) {
+        return false;
+    }
+    if (ta->check && (base < ta->lo || base + size - esz >= ta->hi)) {
+        return false;
+    }
+    all = (uint64_t)(lanes - 1) * ta->step + size;
+    if (all > UINT32_MAX || !pytorchsim_plain_access(env, base, all, is_load)) {
+        for (uint32_t l = 0; l < lanes; l++) {
+            if (!pytorchsim_plain_access(env, base + l * ta->step, size,
+                                         is_load)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* One lane's unit-stride access, from env->vstart < evl. */
 static inline QEMU_ALWAYS_INLINE void
-vext_ldst_us(void *vd, target_ulong base, CPURISCVState *env, uint32_t desc,
-             vext_ldst_elem_fn_tlb *ldst_tlb,
-             vext_ldst_elem_fn_host *ldst_host, uint32_t log2_esz,
-             uint32_t evl, uintptr_t ra, bool is_load)
+vext_ldst_us_lane(void *vd, target_ulong base, CPURISCVState *env,
+                  uint32_t desc, const PyTorchSimAddr *ta,
+                  vext_ldst_elem_fn_tlb *ldst_tlb,
+                  vext_ldst_elem_fn_host *ldst_host, uint32_t log2_esz,
+                  uint32_t evl, uintptr_t ra, bool is_load)
 {
     uint32_t k;
     target_ulong page_split, elems, addr;
@@ -410,9 +846,9 @@ vext_ldst_us(void *vd, target_ulong base, CPURISCVState *env, uint32_t desc,
     uint32_t max_elems = vext_max_elems(desc, log2_esz);
     uint32_t esz = 1 << log2_esz;
     uint32_t msize = nf * esz;
-    int mmu_index = riscv_env_mmu_index(env, false);
 
-    VSTART_CHECK_EARLY_EXIT(env, evl);
+    pytorchsim_spad_check(ta, base + ((env->vstart * nf) << log2_esz));
+    pytorchsim_spad_check(ta, base + (((uint64_t)evl * nf - 1) << log2_esz));
 
 #if defined(CONFIG_USER_ONLY)
     /*
@@ -442,7 +878,7 @@ vext_ldst_us(void *vd, target_ulong base, CPURISCVState *env, uint32_t desc,
     /* Load/store elements in the first page */
     if (likely(elems)) {
         vext_page_ldst_us(env, vd, addr, elems, nf, max_elems, log2_esz,
-                          is_load, mmu_index, ldst_tlb, ldst_host, ra);
+                          is_load, ldst_tlb, ldst_host, ra);
     }
 
     /* Load/store elements in the second page */
@@ -463,11 +899,78 @@ vext_ldst_us(void *vd, target_ulong base, CPURISCVState *env, uint32_t desc,
 
         /* Load/store elements in the second page */
         vext_page_ldst_us(env, vd, addr, elems, nf, max_elems, log2_esz,
-                          is_load, mmu_index, ldst_tlb, ldst_host, ra);
+                          is_load, ldst_tlb, ldst_host, ra);
     }
 
     env->vstart = 0;
     vext_set_tail_elems_1s(evl, vd, desc, nf, esz, max_elems);
+}
+
+/*
+ * One copy of size bytes per lane, lane l at base + l * step.
+ */
+static void __attribute__((noinline))
+pytorchsim_bulk(CPURISCVState *env, uint32_t desc, void *vd,
+                target_ulong base, uint64_t step, uint32_t size, bool is_load)
+{
+    uint8_t *host = g2h_untagged(base);
+
+    if (size == PYTORCHSIM_ROW_BYTES) {
+        VEXT_FOR_LANES_NOVS(l, env, desc, vd) {
+            if (is_load) {
+                pytorchsim_copy(vd, host, PYTORCHSIM_ROW_BYTES);
+            } else {
+                pytorchsim_copy(host, vd, PYTORCHSIM_ROW_BYTES);
+            }
+            host += step;
+        }
+    } else {
+        VEXT_FOR_LANES_NOVS(l, env, desc, vd) {
+            if (is_load) {
+                pytorchsim_copy(vd, host, size);
+            } else {
+                pytorchsim_copy(host, vd, size);
+            }
+            host += step;
+        }
+    }
+    env->vstart = 0;
+}
+#endif
+
+/*
+ * The unit-stride driver: lane window, plain-memory cache, data step.
+ */
+static inline QEMU_ALWAYS_INLINE void
+vext_ldst_us(void *vd, target_ulong base, CPURISCVState *env, uint32_t desc,
+             vext_ldst_elem_fn_tlb *ldst_tlb,
+             vext_ldst_elem_fn_host *ldst_host, uint32_t log2_esz,
+             uint32_t evl, uintptr_t ra, bool is_load)
+{
+    uint32_t nf = vext_nf(desc);
+    uint32_t esz = 1 << log2_esz;
+    PyTorchSimAddr ta = pytorchsim_ldst_begin(env, desc, base, is_load);
+
+    PYTORCHSIM_PLAIN_FORGET();
+#ifdef CONFIG_USER_ONLY
+    if (!HOST_BIG_ENDIAN && nf == 1 && !vext_vta(desc) &&
+        env->vstart == 0 && evl > 0 &&
+        pytorchsim_bulk_ok(env, &ta, base, desc, evl << log2_esz, esz,
+                           is_load)) {
+        pytorchsim_bulk(env, desc, vd, base, ta.step, evl << log2_esz,
+                        is_load);
+        return;
+    }
+#endif
+    VEXT_FOR_LANES(l, env, desc, vd) {
+        pytorchsim_ldst_vstart(env, l);
+        if (env->vstart < evl) {
+            vext_ldst_us_lane(vd, base, env, desc, &ta, ldst_tlb, ldst_host,
+                              log2_esz, evl, ra, is_load);
+        }
+        pytorchsim_ldst_next(&ta, &base);
+    }
+    env->vstart = 0;
 }
 
 /*
@@ -480,8 +983,10 @@ void HELPER(NAME##_mask)(void *vd, void *v0, target_ulong base,     \
                          CPURISCVState *env, uint32_t desc)         \
 {                                                                   \
     uint32_t stride = vext_nf(desc) << ctzl(sizeof(ETYPE));         \
-    vext_ldst_stride(vd, v0, base, stride, env, desc, false,        \
-                     LOAD_FN_TLB, ctzl(sizeof(ETYPE)), GETPC());    \
+    vext_ldst_stride_host(vd, v0, base, stride, env, desc, false,   \
+                          LOAD_FN_TLB, LOAD_FN_HOST, NULL,              \
+                          ctzl(sizeof(ETYPE)),                          \
+                          GETPC(), true);                           \
 }                                                                   \
                                                                     \
 void HELPER(NAME)(void *vd, void *v0, target_ulong base,            \
@@ -501,8 +1006,10 @@ void HELPER(NAME##_mask)(void *vd, void *v0, target_ulong base,          \
                          CPURISCVState *env, uint32_t desc)              \
 {                                                                        \
     uint32_t stride = vext_nf(desc) << ctzl(sizeof(ETYPE));              \
-    vext_ldst_stride(vd, v0, base, stride, env, desc, false,             \
-                     STORE_FN_TLB, ctzl(sizeof(ETYPE)), GETPC());        \
+    vext_ldst_stride_host(vd, v0, base, stride, env, desc, false,        \
+                          STORE_FN_TLB, STORE_FN_HOST, NULL,                 \
+                          ctzl(sizeof(ETYPE)),                               \
+                          GETPC(), false);                               \
 }                                                                        \
                                                                          \
 void HELPER(NAME)(void *vd, void *v0, target_ulong base,                 \
@@ -541,116 +1048,90 @@ void HELPER(vsm_v)(void *vd, void *v0, target_ulong base,
 /*
  * index: access vector element from indexed memory
  */
-typedef target_ulong vext_get_index_addr(target_ulong base,
-        uint32_t idx, void *vs2);
 
-#define GEN_VEXT_GET_INDEX_ADDR(NAME, ETYPE, H)        \
-static target_ulong NAME(target_ulong base,            \
-                         uint32_t idx, void *vs2)      \
-{                                                      \
-    return (base + *((ETYPE *)vs2 + H(idx)));          \
-}
-
-GEN_VEXT_GET_INDEX_ADDR(idx_b, uint8_t,  H1)
-GEN_VEXT_GET_INDEX_ADDR(idx_h, uint16_t, H2)
-GEN_VEXT_GET_INDEX_ADDR(idx_w, uint32_t, H4)
-GEN_VEXT_GET_INDEX_ADDR(idx_d, uint64_t, H8)
-
-static inline void
+/*
+ * Deviation from Spike: indexed forms take vext_ldst_lanes (a Spike bug).
+ */
+static inline QEMU_ALWAYS_INLINE void
 vext_ldst_index(void *vd, void *v0, target_ulong base,
                 void *vs2, CPURISCVState *env, uint32_t desc,
                 vext_get_index_addr get_index_addr,
                 vext_ldst_elem_fn_tlb *ldst_elem,
-                uint32_t log2_esz, uintptr_t ra)
+                vext_ldst_elem_fn_host *ldst_host, vext_ldst_rows_fn *rows,
+                uint32_t log2_esz, uintptr_t ra, bool is_load)
 {
-    uint32_t i, k;
-    uint32_t nf = vext_nf(desc);
-    uint32_t vm = vext_vm(desc);
-    uint32_t max_elems = vext_max_elems(desc, log2_esz);
-    uint32_t esz = 1 << log2_esz;
-    uint32_t vma = vext_vma(desc);
-
-    VSTART_CHECK_EARLY_EXIT(env, env->vl);
-
-    /* load bytes from guest memory */
-    for (i = env->vstart; i < env->vl; env->vstart = ++i) {
-        k = 0;
-        while (k < nf) {
-            if (!vm && !vext_elem_mask(v0, i)) {
-                /* set masked-off elements to 1s */
-                vext_set_elems_1s(vd, vma, (i + k * max_elems) * esz,
-                                  (i + k * max_elems + 1) * esz);
-                k++;
-                continue;
-            }
-            abi_ptr addr = get_index_addr(base, i, vs2) + (k << log2_esz);
-            ldst_elem(env, adjust_addr(env, addr), i + k * max_elems, vd, ra);
-            k++;
-        }
-    }
-    env->vstart = 0;
-
-    vext_set_tail_elems_1s(env->vl, vd, desc, nf, esz, max_elems);
+    vext_ldst_lanes(vd, v0, base, 0, vs2, true, get_index_addr, env, desc,
+                    vext_vm(desc), ldst_elem, ldst_host, rows, log2_esz, ra,
+                    is_load);
 }
 
 #define GEN_VEXT_LD_INDEX(NAME, ETYPE, INDEX_FN, LOAD_FN)                  \
+GEN_VEXT_LDST_ROWS(NAME, true, INDEX_FN, LOAD_FN, ETYPE, true)             \
 void HELPER(NAME)(void *vd, void *v0, target_ulong base,                   \
                   void *vs2, CPURISCVState *env, uint32_t desc)            \
 {                                                                          \
     vext_ldst_index(vd, v0, base, vs2, env, desc, INDEX_FN,                \
-                    LOAD_FN, ctzl(sizeof(ETYPE)), GETPC());                \
+                    LOAD_FN##_tlb, LOAD_FN##_host, VEXT_LDST_ROWS(NAME),   \
+                    ctzl(sizeof(ETYPE)), GETPC(), true);                   \
 }
 
-GEN_VEXT_LD_INDEX(vlxei8_8_v,   int8_t,  idx_b, lde_b_tlb)
-GEN_VEXT_LD_INDEX(vlxei8_16_v,  int16_t, idx_b, lde_h_tlb)
-GEN_VEXT_LD_INDEX(vlxei8_32_v,  int32_t, idx_b, lde_w_tlb)
-GEN_VEXT_LD_INDEX(vlxei8_64_v,  int64_t, idx_b, lde_d_tlb)
-GEN_VEXT_LD_INDEX(vlxei16_8_v,  int8_t,  idx_h, lde_b_tlb)
-GEN_VEXT_LD_INDEX(vlxei16_16_v, int16_t, idx_h, lde_h_tlb)
-GEN_VEXT_LD_INDEX(vlxei16_32_v, int32_t, idx_h, lde_w_tlb)
-GEN_VEXT_LD_INDEX(vlxei16_64_v, int64_t, idx_h, lde_d_tlb)
-GEN_VEXT_LD_INDEX(vlxei32_8_v,  int8_t,  idx_w, lde_b_tlb)
-GEN_VEXT_LD_INDEX(vlxei32_16_v, int16_t, idx_w, lde_h_tlb)
-GEN_VEXT_LD_INDEX(vlxei32_32_v, int32_t, idx_w, lde_w_tlb)
-GEN_VEXT_LD_INDEX(vlxei32_64_v, int64_t, idx_w, lde_d_tlb)
-GEN_VEXT_LD_INDEX(vlxei64_8_v,  int8_t,  idx_d, lde_b_tlb)
-GEN_VEXT_LD_INDEX(vlxei64_16_v, int16_t, idx_d, lde_h_tlb)
-GEN_VEXT_LD_INDEX(vlxei64_32_v, int32_t, idx_d, lde_w_tlb)
-GEN_VEXT_LD_INDEX(vlxei64_64_v, int64_t, idx_d, lde_d_tlb)
+GEN_VEXT_LD_INDEX(vlxei8_8_v,   int8_t,  idx_b, lde_b)
+GEN_VEXT_LD_INDEX(vlxei8_16_v,  int16_t, idx_b, lde_h)
+GEN_VEXT_LD_INDEX(vlxei8_32_v,  int32_t, idx_b, lde_w)
+GEN_VEXT_LD_INDEX(vlxei8_64_v,  int64_t, idx_b, lde_d)
+GEN_VEXT_LD_INDEX(vlxei16_8_v,  int8_t,  idx_h, lde_b)
+GEN_VEXT_LD_INDEX(vlxei16_16_v, int16_t, idx_h, lde_h)
+GEN_VEXT_LD_INDEX(vlxei16_32_v, int32_t, idx_h, lde_w)
+GEN_VEXT_LD_INDEX(vlxei16_64_v, int64_t, idx_h, lde_d)
+GEN_VEXT_LD_INDEX(vlxei32_8_v,  int8_t,  idx_w, lde_b)
+GEN_VEXT_LD_INDEX(vlxei32_16_v, int16_t, idx_w, lde_h)
+GEN_VEXT_LD_INDEX(vlxei32_32_v, int32_t, idx_w, lde_w)
+GEN_VEXT_LD_INDEX(vlxei32_64_v, int64_t, idx_w, lde_d)
+GEN_VEXT_LD_INDEX(vlxei64_8_v,  int8_t,  idx_d, lde_b)
+GEN_VEXT_LD_INDEX(vlxei64_16_v, int16_t, idx_d, lde_h)
+GEN_VEXT_LD_INDEX(vlxei64_32_v, int32_t, idx_d, lde_w)
+GEN_VEXT_LD_INDEX(vlxei64_64_v, int64_t, idx_d, lde_d)
 
 #define GEN_VEXT_ST_INDEX(NAME, ETYPE, INDEX_FN, STORE_FN)       \
+GEN_VEXT_LDST_ROWS(NAME, true, INDEX_FN, STORE_FN, ETYPE, false) \
 void HELPER(NAME)(void *vd, void *v0, target_ulong base,         \
                   void *vs2, CPURISCVState *env, uint32_t desc)  \
 {                                                                \
     vext_ldst_index(vd, v0, base, vs2, env, desc, INDEX_FN,      \
-                    STORE_FN, ctzl(sizeof(ETYPE)),               \
-                    GETPC());                                    \
+                    STORE_FN##_tlb, STORE_FN##_host,             \
+                    VEXT_LDST_ROWS(NAME), ctzl(sizeof(ETYPE)),   \
+                    GETPC(), false);                             \
 }
 
-GEN_VEXT_ST_INDEX(vsxei8_8_v,   int8_t,  idx_b, ste_b_tlb)
-GEN_VEXT_ST_INDEX(vsxei8_16_v,  int16_t, idx_b, ste_h_tlb)
-GEN_VEXT_ST_INDEX(vsxei8_32_v,  int32_t, idx_b, ste_w_tlb)
-GEN_VEXT_ST_INDEX(vsxei8_64_v,  int64_t, idx_b, ste_d_tlb)
-GEN_VEXT_ST_INDEX(vsxei16_8_v,  int8_t,  idx_h, ste_b_tlb)
-GEN_VEXT_ST_INDEX(vsxei16_16_v, int16_t, idx_h, ste_h_tlb)
-GEN_VEXT_ST_INDEX(vsxei16_32_v, int32_t, idx_h, ste_w_tlb)
-GEN_VEXT_ST_INDEX(vsxei16_64_v, int64_t, idx_h, ste_d_tlb)
-GEN_VEXT_ST_INDEX(vsxei32_8_v,  int8_t,  idx_w, ste_b_tlb)
-GEN_VEXT_ST_INDEX(vsxei32_16_v, int16_t, idx_w, ste_h_tlb)
-GEN_VEXT_ST_INDEX(vsxei32_32_v, int32_t, idx_w, ste_w_tlb)
-GEN_VEXT_ST_INDEX(vsxei32_64_v, int64_t, idx_w, ste_d_tlb)
-GEN_VEXT_ST_INDEX(vsxei64_8_v,  int8_t,  idx_d, ste_b_tlb)
-GEN_VEXT_ST_INDEX(vsxei64_16_v, int16_t, idx_d, ste_h_tlb)
-GEN_VEXT_ST_INDEX(vsxei64_32_v, int32_t, idx_d, ste_w_tlb)
-GEN_VEXT_ST_INDEX(vsxei64_64_v, int64_t, idx_d, ste_d_tlb)
+GEN_VEXT_ST_INDEX(vsxei8_8_v,   int8_t,  idx_b, ste_b)
+GEN_VEXT_ST_INDEX(vsxei8_16_v,  int16_t, idx_b, ste_h)
+GEN_VEXT_ST_INDEX(vsxei8_32_v,  int32_t, idx_b, ste_w)
+GEN_VEXT_ST_INDEX(vsxei8_64_v,  int64_t, idx_b, ste_d)
+GEN_VEXT_ST_INDEX(vsxei16_8_v,  int8_t,  idx_h, ste_b)
+GEN_VEXT_ST_INDEX(vsxei16_16_v, int16_t, idx_h, ste_h)
+GEN_VEXT_ST_INDEX(vsxei16_32_v, int32_t, idx_h, ste_w)
+GEN_VEXT_ST_INDEX(vsxei16_64_v, int64_t, idx_h, ste_d)
+GEN_VEXT_ST_INDEX(vsxei32_8_v,  int8_t,  idx_w, ste_b)
+GEN_VEXT_ST_INDEX(vsxei32_16_v, int16_t, idx_w, ste_h)
+GEN_VEXT_ST_INDEX(vsxei32_32_v, int32_t, idx_w, ste_w)
+GEN_VEXT_ST_INDEX(vsxei32_64_v, int64_t, idx_w, ste_d)
+GEN_VEXT_ST_INDEX(vsxei64_8_v,  int8_t,  idx_d, ste_b)
+GEN_VEXT_ST_INDEX(vsxei64_16_v, int16_t, idx_d, ste_h)
+GEN_VEXT_ST_INDEX(vsxei64_32_v, int32_t, idx_d, ste_w)
+GEN_VEXT_ST_INDEX(vsxei64_64_v, int64_t, idx_d, ste_d)
 
 /*
  * unit-stride fault-only-fisrt load instructions
  */
+/*
+ * Deviation from Spike: VI_LDST_FF is a unit-stride load per lane here.
+ */
 static inline void
-vext_ldff(void *vd, void *v0, target_ulong base, CPURISCVState *env,
-          uint32_t desc, vext_ldst_elem_fn_tlb *ldst_tlb,
-          vext_ldst_elem_fn_host *ldst_host, uint32_t log2_esz, uintptr_t ra)
+vext_ldff_lane(void *vd, void *v0, target_ulong base, CPURISCVState *env,
+               uint32_t desc, const PyTorchSimAddr *ta,
+               vext_ldst_elem_fn_tlb *ldst_tlb,
+               vext_ldst_elem_fn_host *ldst_host, uint32_t log2_esz,
+               uintptr_t ra)
 {
     uint32_t i, k, vl = 0;
     uint32_t nf = vext_nf(desc);
@@ -664,7 +1145,9 @@ vext_ldff(void *vd, void *v0, target_ulong base, CPURISCVState *env,
     int flags, probe_flags;
     void *host;
 
-    VSTART_CHECK_EARLY_EXIT(env, env->vl);
+    pytorchsim_spad_check(ta, base + ((env->vstart * nf) << log2_esz));
+    pytorchsim_spad_check(ta,
+                          base + (((uint64_t)env->vl * nf - 1) << log2_esz));
 
     addr = base + ((env->vstart * nf) << log2_esz);
     page_split = -(addr | TARGET_PAGE_MASK);
@@ -736,7 +1219,7 @@ ProbeSuccess:
             /* Load/store elements in the first page */
             if (likely(elems)) {
                 vext_page_ldst_us(env, vd, addr, elems, nf, max_elems,
-                                  log2_esz, true, mmu_index, ldst_tlb,
+                                  log2_esz, true, ldst_tlb,
                                   ldst_host, ra);
             }
 
@@ -758,7 +1241,7 @@ ProbeSuccess:
 
                 /* Load/store elements in the second page */
                 vext_page_ldst_us(env, vd, addr, elems, nf, max_elems,
-                                  log2_esz, true, mmu_index, ldst_tlb,
+                                  log2_esz, true, ldst_tlb,
                                   ldst_host, ra);
             }
         } else {
@@ -783,6 +1266,28 @@ ProbeSuccess:
     env->vstart = 0;
 
     vext_set_tail_elems_1s(env->vl, vd, desc, nf, esz, max_elems);
+}
+
+/*
+ * The lanes run one after the other; a fault leaves env->vl for later lanes.
+ */
+static inline void
+vext_ldff(void *vd, void *v0, target_ulong base, CPURISCVState *env,
+          uint32_t desc, vext_ldst_elem_fn_tlb *ldst_tlb,
+          vext_ldst_elem_fn_host *ldst_host, uint32_t log2_esz, uintptr_t ra)
+{
+    PyTorchSimAddr ta = pytorchsim_ldst_begin(env, desc, base, true);
+
+    PYTORCHSIM_PLAIN_FORGET();
+    VEXT_FOR_LANES(l, env, desc, vd, v0) {
+        pytorchsim_ldst_vstart(env, l);
+        if (env->vstart < env->vl) {
+            vext_ldff_lane(vd, v0, base, env, desc, &ta, ldst_tlb, ldst_host,
+                           log2_esz, ra);
+        }
+        pytorchsim_ldst_next(&ta, &base);
+    }
+    env->vstart = 0;
 }
 
 #define GEN_VEXT_LDFF(NAME, ETYPE, LOAD_FN_TLB, LOAD_FN_HOST)   \
@@ -812,10 +1317,11 @@ GEN_VEXT_LDFF(vle64ff_v, int64_t, lde_d_tlb, lde_d_host)
  * load and store whole register instructions
  */
 static inline QEMU_ALWAYS_INLINE void
-vext_ldst_whole(void *vd, target_ulong base, CPURISCVState *env, uint32_t desc,
-                vext_ldst_elem_fn_tlb *ldst_tlb,
-                vext_ldst_elem_fn_host *ldst_host, uint32_t log2_esz,
-                uintptr_t ra, bool is_load)
+vext_ldst_whole_lane(void *vd, target_ulong base, CPURISCVState *env,
+                     uint32_t desc, const PyTorchSimAddr *ta,
+                     vext_ldst_elem_fn_tlb *ldst_tlb,
+                     vext_ldst_elem_fn_host *ldst_host, uint32_t log2_esz,
+                     uintptr_t ra, bool is_load)
 {
     target_ulong page_split, elems, addr;
     uint32_t nf = vext_nf(desc);
@@ -823,7 +1329,11 @@ vext_ldst_whole(void *vd, target_ulong base, CPURISCVState *env, uint32_t desc,
     uint32_t max_elems = vlenb >> log2_esz;
     uint32_t evl = nf * max_elems;
     uint32_t esz = 1 << log2_esz;
-    int mmu_index = riscv_env_mmu_index(env, false);
+
+    if (env->vstart < evl) {
+        pytorchsim_spad_check(ta, base + (env->vstart << log2_esz));
+        pytorchsim_spad_check(ta, base + (((uint64_t)evl - 1) << log2_esz));
+    }
 
     /* Calculate the page range of first page */
     addr = base + (env->vstart << log2_esz);
@@ -837,7 +1347,7 @@ vext_ldst_whole(void *vd, target_ulong base, CPURISCVState *env, uint32_t desc,
     /* Load/store elements in the first page */
     if (likely(elems)) {
         vext_page_ldst_us(env, vd, addr, elems, 1, max_elems, log2_esz,
-                          is_load, mmu_index, ldst_tlb, ldst_host, ra);
+                          is_load, ldst_tlb, ldst_host, ra);
     }
 
     /* Load/store elements in the second page */
@@ -855,9 +1365,43 @@ vext_ldst_whole(void *vd, target_ulong base, CPURISCVState *env, uint32_t desc,
 
         /* Load/store elements in the second page */
         vext_page_ldst_us(env, vd, addr, elems, 1, max_elems, log2_esz,
-                          is_load, mmu_index, ldst_tlb, ldst_host, ra);
+                          is_load, ldst_tlb, ldst_host, ra);
     }
 
+    env->vstart = 0;
+}
+
+/*
+ * Whole-row data step per lane when pytorchsim_bulk_ok, else element path.
+ */
+static inline QEMU_ALWAYS_INLINE void
+vext_ldst_whole(void *vd, target_ulong base, CPURISCVState *env, uint32_t desc,
+                vext_ldst_elem_fn_tlb *ldst_tlb,
+                vext_ldst_elem_fn_host *ldst_host, uint32_t log2_esz,
+                uintptr_t ra, bool is_load)
+{
+    PyTorchSimAddr ta;
+    uint32_t size = vext_nf(desc) * riscv_cpu_cfg(env)->vlenb;
+
+    if (env->vstart >= (size >> log2_esz)) {
+        env->vstart = 0;
+        return;
+    }
+    ta = pytorchsim_ldst_begin(env, desc, base, false);
+    PYTORCHSIM_PLAIN_FORGET();
+#ifdef CONFIG_USER_ONLY
+    if (!HOST_BIG_ENDIAN && env->vstart == 0 &&
+        pytorchsim_bulk_ok(env, &ta, base, desc, size, 1 << log2_esz,
+                           is_load)) {
+        pytorchsim_bulk(env, desc, vd, base, ta.step, size, is_load);
+        return;
+    }
+#endif
+    VEXT_FOR_LANES(l, env, desc, vd) {
+        vext_ldst_whole_lane(vd, base, env, desc, &ta, ldst_tlb, ldst_host,
+                             log2_esz, ra, is_load);
+        pytorchsim_ldst_next(&ta, &base);
+    }
     env->vstart = 0;
 }
 
@@ -931,6 +1475,33 @@ GEN_VEXT_ST_WHOLE(vs8r_v, int8_t, ste_b_tlb, ste_b_host)
 #define DO_SUB(N, M) (N - M)
 #define DO_RSUB(N, M) (M - N)
 
+#define GEN_VEXT_VV_ROWS(NAME, ESZ, OP)                                       \
+static inline QEMU_ALWAYS_INLINE void                                         \
+glue(NAME, _row)(void *vd, void *vs1, void *vs2, uint32_t n)                  \
+{                                                                             \
+    PYTORCHSIM_ROW_OP(ESZ, OP, vd, vs1, vs2, n, PYTORCHSIM_S1V);              \
+}                                                                             \
+void HELPER(NAME)(void *vd, void *v0, void *vs1, void *vs2,                   \
+                  CPURISCVState *env, uint32_t desc)                          \
+{                                                                             \
+    do_vext_vv_row(vd, v0, vs1, vs2, env, desc, do_##NAME, glue(NAME, _row),  \
+                   ESZ);                                                      \
+}
+
+#define GEN_VEXT_VX_ROWS(NAME, ESZ, OP)                                       \
+static inline QEMU_ALWAYS_INLINE void                                         \
+glue(NAME, _row)(void *vd, target_long s1, void *vs2, uint32_t n)             \
+{                                                                             \
+    PYTORCHSIM_ET_##ESZ x = s1;                                               \
+    PYTORCHSIM_ROW_OP(ESZ, OP, vd, x, vs2, n, PYTORCHSIM_S1X);                \
+}                                                                             \
+void HELPER(NAME)(void *vd, void *v0, target_ulong s1, void *vs2,             \
+                  CPURISCVState *env, uint32_t desc)                          \
+{                                                                             \
+    do_vext_vx_row(vd, v0, s1, vs2, env, desc, do_##NAME, glue(NAME, _row),   \
+                   ESZ);                                                      \
+}
+
 RVVCALL(OPIVV2, vadd_vv_b, OP_SSS_B, H1, H1, H1, DO_ADD)
 RVVCALL(OPIVV2, vadd_vv_h, OP_SSS_H, H2, H2, H2, DO_ADD)
 RVVCALL(OPIVV2, vadd_vv_w, OP_SSS_W, H4, H4, H4, DO_ADD)
@@ -940,14 +1511,14 @@ RVVCALL(OPIVV2, vsub_vv_h, OP_SSS_H, H2, H2, H2, DO_SUB)
 RVVCALL(OPIVV2, vsub_vv_w, OP_SSS_W, H4, H4, H4, DO_SUB)
 RVVCALL(OPIVV2, vsub_vv_d, OP_SSS_D, H8, H8, H8, DO_SUB)
 
-GEN_VEXT_VV(vadd_vv_b, 1)
-GEN_VEXT_VV(vadd_vv_h, 2)
-GEN_VEXT_VV(vadd_vv_w, 4)
-GEN_VEXT_VV(vadd_vv_d, 8)
-GEN_VEXT_VV(vsub_vv_b, 1)
-GEN_VEXT_VV(vsub_vv_h, 2)
-GEN_VEXT_VV(vsub_vv_w, 4)
-GEN_VEXT_VV(vsub_vv_d, 8)
+GEN_VEXT_VV_ROWS(vadd_vv_b, 1, DO_ADD)
+GEN_VEXT_VV_ROWS(vadd_vv_h, 2, DO_ADD)
+GEN_VEXT_VV_ROWS(vadd_vv_w, 4, DO_ADD)
+GEN_VEXT_VV_ROWS(vadd_vv_d, 8, DO_ADD)
+GEN_VEXT_VV_ROWS(vsub_vv_b, 1, DO_SUB)
+GEN_VEXT_VV_ROWS(vsub_vv_h, 2, DO_SUB)
+GEN_VEXT_VV_ROWS(vsub_vv_w, 4, DO_SUB)
+GEN_VEXT_VV_ROWS(vsub_vv_d, 8, DO_SUB)
 
 
 RVVCALL(OPIVX2, vadd_vx_b, OP_SSS_B, H1, H1, DO_ADD)
@@ -963,18 +1534,18 @@ RVVCALL(OPIVX2, vrsub_vx_h, OP_SSS_H, H2, H2, DO_RSUB)
 RVVCALL(OPIVX2, vrsub_vx_w, OP_SSS_W, H4, H4, DO_RSUB)
 RVVCALL(OPIVX2, vrsub_vx_d, OP_SSS_D, H8, H8, DO_RSUB)
 
-GEN_VEXT_VX(vadd_vx_b, 1)
-GEN_VEXT_VX(vadd_vx_h, 2)
-GEN_VEXT_VX(vadd_vx_w, 4)
-GEN_VEXT_VX(vadd_vx_d, 8)
-GEN_VEXT_VX(vsub_vx_b, 1)
-GEN_VEXT_VX(vsub_vx_h, 2)
-GEN_VEXT_VX(vsub_vx_w, 4)
-GEN_VEXT_VX(vsub_vx_d, 8)
-GEN_VEXT_VX(vrsub_vx_b, 1)
-GEN_VEXT_VX(vrsub_vx_h, 2)
-GEN_VEXT_VX(vrsub_vx_w, 4)
-GEN_VEXT_VX(vrsub_vx_d, 8)
+GEN_VEXT_VX_ROWS(vadd_vx_b, 1, DO_ADD)
+GEN_VEXT_VX_ROWS(vadd_vx_h, 2, DO_ADD)
+GEN_VEXT_VX_ROWS(vadd_vx_w, 4, DO_ADD)
+GEN_VEXT_VX_ROWS(vadd_vx_d, 8, DO_ADD)
+GEN_VEXT_VX_ROWS(vsub_vx_b, 1, DO_SUB)
+GEN_VEXT_VX_ROWS(vsub_vx_h, 2, DO_SUB)
+GEN_VEXT_VX_ROWS(vsub_vx_w, 4, DO_SUB)
+GEN_VEXT_VX_ROWS(vsub_vx_d, 8, DO_SUB)
+GEN_VEXT_VX_ROWS(vrsub_vx_b, 1, DO_RSUB)
+GEN_VEXT_VX_ROWS(vrsub_vx_h, 2, DO_RSUB)
+GEN_VEXT_VX_ROWS(vrsub_vx_w, 4, DO_RSUB)
+GEN_VEXT_VX_ROWS(vrsub_vx_d, 8, DO_RSUB)
 
 void HELPER(vec_rsubs8)(void *d, void *a, uint64_t b, uint32_t desc)
 {
@@ -1144,16 +1715,19 @@ void HELPER(NAME)(void *vd, void *v0, void *vs1, void *vs2,   \
                                                               \
     VSTART_CHECK_EARLY_EXIT(env, vl);                         \
                                                               \
-    for (i = env->vstart; i < vl; i++) {                      \
-        ETYPE s1 = *((ETYPE *)vs1 + H(i));                    \
-        ETYPE s2 = *((ETYPE *)vs2 + H(i));                    \
-        ETYPE carry = vext_elem_mask(v0, i);                  \
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs1, vs2) {          \
+        for (i = env->vstart; i < vl; i++) {                  \
+            ETYPE s1 = *((ETYPE *)vs1 + H(i));                \
+            ETYPE s2 = *((ETYPE *)vs2 + H(i));                \
+            ETYPE carry = vext_elem_mask(v0, i);              \
                                                               \
-        *((ETYPE *)vd + H(i)) = DO_OP(s2, s1, carry);         \
+            *((ETYPE *)vd + H(i)) = DO_OP(s2, s1, carry);     \
+        }                                                     \
+        env->vstart = 0;                                      \
+        /* set tail elements to 1s */                         \
+        vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz); \
     }                                                         \
     env->vstart = 0;                                          \
-    /* set tail elements to 1s */                             \
-    vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);  \
 }
 
 GEN_VEXT_VADC_VVM(vadc_vvm_b, uint8_t,  H1, DO_VADC)
@@ -1178,15 +1752,18 @@ void HELPER(NAME)(void *vd, void *v0, target_ulong s1, void *vs2,        \
                                                                          \
     VSTART_CHECK_EARLY_EXIT(env, vl);                                    \
                                                                          \
-    for (i = env->vstart; i < vl; i++) {                                 \
-        ETYPE s2 = *((ETYPE *)vs2 + H(i));                               \
-        ETYPE carry = vext_elem_mask(v0, i);                             \
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs2) {                          \
+        for (i = env->vstart; i < vl; i++) {                             \
+            ETYPE s2 = *((ETYPE *)vs2 + H(i));                           \
+            ETYPE carry = vext_elem_mask(v0, i);                         \
                                                                          \
-        *((ETYPE *)vd + H(i)) = DO_OP(s2, (ETYPE)(target_long)s1, carry);\
+            *((ETYPE *)vd + H(i)) = DO_OP(s2, (ETYPE)(target_long)s1, carry); \
+        }                                                                \
+        env->vstart = 0;                                                 \
+        /* set tail elements to 1s */                                    \
+        vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);         \
     }                                                                    \
     env->vstart = 0;                                                     \
-    /* set tail elements to 1s */                                        \
-    vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);             \
 }
 
 GEN_VEXT_VADC_VXM(vadc_vxm_b, uint8_t,  H1, DO_VADC)
@@ -1215,22 +1792,25 @@ void HELPER(NAME)(void *vd, void *v0, void *vs1, void *vs2,   \
                                                               \
     VSTART_CHECK_EARLY_EXIT(env, vl);                         \
                                                               \
-    for (i = env->vstart; i < vl; i++) {                      \
-        ETYPE s1 = *((ETYPE *)vs1 + H(i));                    \
-        ETYPE s2 = *((ETYPE *)vs2 + H(i));                    \
-        ETYPE carry = !vm && vext_elem_mask(v0, i);           \
-        vext_set_elem_mask(vd, i, DO_OP(s2, s1, carry));      \
-    }                                                         \
-    env->vstart = 0;                                          \
-    /*
-     * mask destination register are always tail-agnostic
-     * set tail elements to 1s
-     */                                                       \
-    if (vta_all_1s) {                                         \
-        for (; i < total_elems; i++) {                        \
-            vext_set_elem_mask(vd, i, 1);                     \
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs1, vs2) {          \
+        for (i = env->vstart; i < vl; i++) {                  \
+            ETYPE s1 = *((ETYPE *)vs1 + H(i));                \
+            ETYPE s2 = *((ETYPE *)vs2 + H(i));                \
+            ETYPE carry = !vm && vext_elem_mask(v0, i);       \
+            vext_set_elem_mask(vd, i, DO_OP(s2, s1, carry));  \
+        }                                                     \
+        env->vstart = 0;                                      \
+        /*
+         * mask destination register are always tail-agnostic
+         * set tail elements to 1s
+         */                                                   \
+        if (vta_all_1s) {                                     \
+            for (; i < total_elems; i++) {                    \
+                vext_set_elem_mask(vd, i, 1);                 \
+            }                                                 \
         }                                                     \
     }                                                         \
+    env->vstart = 0;                                          \
 }
 
 GEN_VEXT_VMADC_VVM(vmadc_vvm_b, uint8_t,  H1, DO_MADC)
@@ -1255,22 +1835,25 @@ void HELPER(NAME)(void *vd, void *v0, target_ulong s1,          \
                                                                 \
     VSTART_CHECK_EARLY_EXIT(env, vl);                           \
                                                                 \
-    for (i = env->vstart; i < vl; i++) {                        \
-        ETYPE s2 = *((ETYPE *)vs2 + H(i));                      \
-        ETYPE carry = !vm && vext_elem_mask(v0, i);             \
-        vext_set_elem_mask(vd, i,                               \
-                DO_OP(s2, (ETYPE)(target_long)s1, carry));      \
-    }                                                           \
-    env->vstart = 0;                                            \
-    /*
-     * mask destination register are always tail-agnostic
-     * set tail elements to 1s
-     */                                                         \
-    if (vta_all_1s) {                                           \
-        for (; i < total_elems; i++) {                          \
-            vext_set_elem_mask(vd, i, 1);                       \
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs2) {                 \
+        for (i = env->vstart; i < vl; i++) {                    \
+            ETYPE s2 = *((ETYPE *)vs2 + H(i));                  \
+            ETYPE carry = !vm && vext_elem_mask(v0, i);         \
+            vext_set_elem_mask(vd, i,                           \
+                    DO_OP(s2, (ETYPE)(target_long)s1, carry));  \
+        }                                                       \
+        env->vstart = 0;                                        \
+        /*
+         * mask destination register are always tail-agnostic
+         * set tail elements to 1s
+         */                                                     \
+        if (vta_all_1s) {                                       \
+            for (; i < total_elems; i++) {                      \
+                vext_set_elem_mask(vd, i, 1);                   \
+            }                                                   \
         }                                                       \
     }                                                           \
+    env->vstart = 0;                                            \
 }
 
 GEN_VEXT_VMADC_VXM(vmadc_vxm_b, uint8_t,  H1, DO_MADC)
@@ -1296,18 +1879,18 @@ RVVCALL(OPIVV2, vxor_vv_b, OP_SSS_B, H1, H1, H1, DO_XOR)
 RVVCALL(OPIVV2, vxor_vv_h, OP_SSS_H, H2, H2, H2, DO_XOR)
 RVVCALL(OPIVV2, vxor_vv_w, OP_SSS_W, H4, H4, H4, DO_XOR)
 RVVCALL(OPIVV2, vxor_vv_d, OP_SSS_D, H8, H8, H8, DO_XOR)
-GEN_VEXT_VV(vand_vv_b, 1)
-GEN_VEXT_VV(vand_vv_h, 2)
-GEN_VEXT_VV(vand_vv_w, 4)
-GEN_VEXT_VV(vand_vv_d, 8)
-GEN_VEXT_VV(vor_vv_b, 1)
-GEN_VEXT_VV(vor_vv_h, 2)
-GEN_VEXT_VV(vor_vv_w, 4)
-GEN_VEXT_VV(vor_vv_d, 8)
-GEN_VEXT_VV(vxor_vv_b, 1)
-GEN_VEXT_VV(vxor_vv_h, 2)
-GEN_VEXT_VV(vxor_vv_w, 4)
-GEN_VEXT_VV(vxor_vv_d, 8)
+GEN_VEXT_VV_ROWS(vand_vv_b, 1, DO_AND)
+GEN_VEXT_VV_ROWS(vand_vv_h, 2, DO_AND)
+GEN_VEXT_VV_ROWS(vand_vv_w, 4, DO_AND)
+GEN_VEXT_VV_ROWS(vand_vv_d, 8, DO_AND)
+GEN_VEXT_VV_ROWS(vor_vv_b, 1, DO_OR)
+GEN_VEXT_VV_ROWS(vor_vv_h, 2, DO_OR)
+GEN_VEXT_VV_ROWS(vor_vv_w, 4, DO_OR)
+GEN_VEXT_VV_ROWS(vor_vv_d, 8, DO_OR)
+GEN_VEXT_VV_ROWS(vxor_vv_b, 1, DO_XOR)
+GEN_VEXT_VV_ROWS(vxor_vv_h, 2, DO_XOR)
+GEN_VEXT_VV_ROWS(vxor_vv_w, 4, DO_XOR)
+GEN_VEXT_VV_ROWS(vxor_vv_d, 8, DO_XOR)
 
 RVVCALL(OPIVX2, vand_vx_b, OP_SSS_B, H1, H1, DO_AND)
 RVVCALL(OPIVX2, vand_vx_h, OP_SSS_H, H2, H2, DO_AND)
@@ -1321,18 +1904,18 @@ RVVCALL(OPIVX2, vxor_vx_b, OP_SSS_B, H1, H1, DO_XOR)
 RVVCALL(OPIVX2, vxor_vx_h, OP_SSS_H, H2, H2, DO_XOR)
 RVVCALL(OPIVX2, vxor_vx_w, OP_SSS_W, H4, H4, DO_XOR)
 RVVCALL(OPIVX2, vxor_vx_d, OP_SSS_D, H8, H8, DO_XOR)
-GEN_VEXT_VX(vand_vx_b, 1)
-GEN_VEXT_VX(vand_vx_h, 2)
-GEN_VEXT_VX(vand_vx_w, 4)
-GEN_VEXT_VX(vand_vx_d, 8)
-GEN_VEXT_VX(vor_vx_b, 1)
-GEN_VEXT_VX(vor_vx_h, 2)
-GEN_VEXT_VX(vor_vx_w, 4)
-GEN_VEXT_VX(vor_vx_d, 8)
-GEN_VEXT_VX(vxor_vx_b, 1)
-GEN_VEXT_VX(vxor_vx_h, 2)
-GEN_VEXT_VX(vxor_vx_w, 4)
-GEN_VEXT_VX(vxor_vx_d, 8)
+GEN_VEXT_VX_ROWS(vand_vx_b, 1, DO_AND)
+GEN_VEXT_VX_ROWS(vand_vx_h, 2, DO_AND)
+GEN_VEXT_VX_ROWS(vand_vx_w, 4, DO_AND)
+GEN_VEXT_VX_ROWS(vand_vx_d, 8, DO_AND)
+GEN_VEXT_VX_ROWS(vor_vx_b, 1, DO_OR)
+GEN_VEXT_VX_ROWS(vor_vx_h, 2, DO_OR)
+GEN_VEXT_VX_ROWS(vor_vx_w, 4, DO_OR)
+GEN_VEXT_VX_ROWS(vor_vx_d, 8, DO_OR)
+GEN_VEXT_VX_ROWS(vxor_vx_b, 1, DO_XOR)
+GEN_VEXT_VX_ROWS(vxor_vx_h, 2, DO_XOR)
+GEN_VEXT_VX_ROWS(vxor_vx_w, 4, DO_XOR)
+GEN_VEXT_VX_ROWS(vxor_vx_d, 8, DO_XOR)
 
 /* Vector Single-Width Bit Shift Instructions */
 #define DO_SLL(N, M)  (N << (M))
@@ -1353,19 +1936,22 @@ void HELPER(NAME)(void *vd, void *v0, void *vs1,                          \
                                                                           \
     VSTART_CHECK_EARLY_EXIT(env, vl);                                     \
                                                                           \
-    for (i = env->vstart; i < vl; i++) {                                  \
-        if (!vm && !vext_elem_mask(v0, i)) {                              \
-            /* set masked-off elements to 1s */                           \
-            vext_set_elems_1s(vd, vma, i * esz, (i + 1) * esz);           \
-            continue;                                                     \
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs1, vs2) {                      \
+        for (i = env->vstart; i < vl; i++) {                              \
+            if (!vm && !vext_elem_mask(v0, i)) {                          \
+                /* set masked-off elements to 1s */                       \
+                vext_set_elems_1s(vd, vma, i * esz, (i + 1) * esz);       \
+                continue;                                                 \
+            }                                                             \
+            TS1 s1 = *((TS1 *)vs1 + HS1(i));                              \
+            TS2 s2 = *((TS2 *)vs2 + HS2(i));                              \
+            *((TS1 *)vd + HS1(i)) = OP(s2, s1 & MASK);                    \
         }                                                                 \
-        TS1 s1 = *((TS1 *)vs1 + HS1(i));                                  \
-        TS2 s2 = *((TS2 *)vs2 + HS2(i));                                  \
-        *((TS1 *)vd + HS1(i)) = OP(s2, s1 & MASK);                        \
+        env->vstart = 0;                                                  \
+        /* set tail elements to 1s */                                     \
+        vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);          \
     }                                                                     \
     env->vstart = 0;                                                      \
-    /* set tail elements to 1s */                                         \
-    vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);              \
 }
 
 GEN_VEXT_SHIFT_VV(vsll_vv_b, uint8_t,  uint8_t, H1, H1, DO_SLL, 0x7)
@@ -1402,19 +1988,22 @@ void HELPER(NAME)(void *vd, void *v0, target_ulong s1,      \
                                                             \
     VSTART_CHECK_EARLY_EXIT(env, vl);                       \
                                                             \
-    for (i = env->vstart; i < vl; i++) {                    \
-        if (!vm && !vext_elem_mask(v0, i)) {                \
-            /* set masked-off elements to 1s */             \
-            vext_set_elems_1s(vd, vma, i * esz,             \
-                              (i + 1) * esz);               \
-            continue;                                       \
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs2) {             \
+        for (i = env->vstart; i < vl; i++) {                \
+            if (!vm && !vext_elem_mask(v0, i)) {            \
+                /* set masked-off elements to 1s */         \
+                vext_set_elems_1s(vd, vma, i * esz,         \
+                                  (i + 1) * esz);           \
+                continue;                                   \
+            }                                               \
+            TS2 s2 = *((TS2 *)vs2 + HS2(i));                \
+            *((TD *)vd + HD(i)) = OP(s2, s1 & MASK);        \
         }                                                   \
-        TS2 s2 = *((TS2 *)vs2 + HS2(i));                    \
-        *((TD *)vd + HD(i)) = OP(s2, s1 & MASK);            \
+        env->vstart = 0;                                    \
+        /* set tail elements to 1s */                       \
+        vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz); \
     }                                                       \
     env->vstart = 0;                                        \
-    /* set tail elements to 1s */                           \
-    vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);\
 }
 
 GEN_VEXT_SHIFT_VX(vsll_vx_b, uint8_t, int8_t, H1, H1, DO_SLL, 0x7)
@@ -1466,28 +2055,54 @@ void HELPER(NAME)(void *vd, void *v0, void *vs1, void *vs2,   \
                                                               \
     VSTART_CHECK_EARLY_EXIT(env, vl);                         \
                                                               \
-    for (i = env->vstart; i < vl; i++) {                      \
-        ETYPE s1 = *((ETYPE *)vs1 + H(i));                    \
-        ETYPE s2 = *((ETYPE *)vs2 + H(i));                    \
-        if (!vm && !vext_elem_mask(v0, i)) {                  \
-            /* set masked-off elements to 1s */               \
-            if (vma) {                                        \
+    if (!HOST_BIG_ENDIAN && env->vstart == 0 && vm && !vta_all_1s) { \
+        VEXT_FOR_LANES_NOVS(l, env, desc, vd, v0, vs1, vs2) { \
+            for (i = 0; i < vl; i += 64) {                    \
+                uint32_t e = MIN(vl - i, 64), j = 0;          \
+                uint64_t bits = 0;                            \
+                uint64_t *w = (uint64_t *)vd + i / 64;        \
+                ETYPE *a = (ETYPE *)vs2, *b = (ETYPE *)vs1;   \
+                for (; j + 8 <= e; j += 8) {                  \
+                    _Pragma("GCC unroll 8")                   \
+                    for (uint32_t k = 0; k < 8; k++) {        \
+                        bits |= (uint64_t)(DO_OP(a[H(i + j + k)], \
+                                b[H(i + j + k)]) != 0) << (j + k); \
+                    }                                         \
+                }                                             \
+                for (; j < e; j++) {                          \
+                    bits |= (uint64_t)(DO_OP(a[H(i + j)],     \
+                            b[H(i + j)]) != 0) << j;          \
+                }                                             \
+                *w = (*w & ~MAKE_64BIT_MASK(0, e)) | bits;    \
+            }                                                 \
+        }                                                     \
+        return;                                               \
+    }                                                         \
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs1, vs2) {          \
+        for (i = env->vstart; i < vl; i++) {                  \
+            ETYPE s1 = *((ETYPE *)vs1 + H(i));                \
+            ETYPE s2 = *((ETYPE *)vs2 + H(i));                \
+            if (!vm && !vext_elem_mask(v0, i)) {              \
+                /* set masked-off elements to 1s */           \
+                if (vma) {                                    \
+                    vext_set_elem_mask(vd, i, 1);             \
+                }                                             \
+                continue;                                     \
+            }                                                 \
+            vext_set_elem_mask(vd, i, DO_OP(s2, s1));         \
+        }                                                     \
+        env->vstart = 0;                                      \
+        /*
+         * mask destination register are always tail-agnostic
+         * set tail elements to 1s
+         */                                                   \
+        if (vta_all_1s) {                                     \
+            for (; i < total_elems; i++) {                    \
                 vext_set_elem_mask(vd, i, 1);                 \
             }                                                 \
-            continue;                                         \
         }                                                     \
-        vext_set_elem_mask(vd, i, DO_OP(s2, s1));             \
     }                                                         \
     env->vstart = 0;                                          \
-    /*
-     * mask destination register are always tail-agnostic
-     * set tail elements to 1s
-     */                                                       \
-    if (vta_all_1s) {                                         \
-        for (; i < total_elems; i++) {                        \
-            vext_set_elem_mask(vd, i, 1);                     \
-        }                                                     \
-    }                                                         \
 }
 
 GEN_VEXT_CMP_VV(vmseq_vv_b, uint8_t,  H1, DO_MSEQ)
@@ -1533,28 +2148,31 @@ void HELPER(NAME)(void *vd, void *v0, target_ulong s1, void *vs2,   \
                                                                     \
     VSTART_CHECK_EARLY_EXIT(env, vl);                               \
                                                                     \
-    for (i = env->vstart; i < vl; i++) {                            \
-        ETYPE s2 = *((ETYPE *)vs2 + H(i));                          \
-        if (!vm && !vext_elem_mask(v0, i)) {                        \
-            /* set masked-off elements to 1s */                     \
-            if (vma) {                                              \
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs2) {                     \
+        for (i = env->vstart; i < vl; i++) {                        \
+            ETYPE s2 = *((ETYPE *)vs2 + H(i));                      \
+            if (!vm && !vext_elem_mask(v0, i)) {                    \
+                /* set masked-off elements to 1s */                 \
+                if (vma) {                                          \
+                    vext_set_elem_mask(vd, i, 1);                   \
+                }                                                   \
+                continue;                                           \
+            }                                                       \
+            vext_set_elem_mask(vd, i,                               \
+                    DO_OP(s2, (ETYPE)(target_long)s1));             \
+        }                                                           \
+        env->vstart = 0;                                            \
+        /*
+         * mask destination register are always tail-agnostic
+         * set tail elements to 1s
+         */                                                         \
+        if (vta_all_1s) {                                           \
+            for (; i < total_elems; i++) {                          \
                 vext_set_elem_mask(vd, i, 1);                       \
             }                                                       \
-            continue;                                               \
         }                                                           \
-        vext_set_elem_mask(vd, i,                                   \
-                DO_OP(s2, (ETYPE)(target_long)s1));                 \
     }                                                               \
     env->vstart = 0;                                                \
-    /*
-     * mask destination register are always tail-agnostic
-     * set tail elements to 1s
-     */                                                             \
-    if (vta_all_1s) {                                               \
-        for (; i < total_elems; i++) {                              \
-            vext_set_elem_mask(vd, i, 1);                           \
-        }                                                           \
-    }                                                               \
 }
 
 GEN_VEXT_CMP_VX(vmseq_vx_b, uint8_t,  H1, DO_MSEQ)
@@ -1670,10 +2288,10 @@ RVVCALL(OPIVV2, vmul_vv_b, OP_SSS_B, H1, H1, H1, DO_MUL)
 RVVCALL(OPIVV2, vmul_vv_h, OP_SSS_H, H2, H2, H2, DO_MUL)
 RVVCALL(OPIVV2, vmul_vv_w, OP_SSS_W, H4, H4, H4, DO_MUL)
 RVVCALL(OPIVV2, vmul_vv_d, OP_SSS_D, H8, H8, H8, DO_MUL)
-GEN_VEXT_VV(vmul_vv_b, 1)
-GEN_VEXT_VV(vmul_vv_h, 2)
-GEN_VEXT_VV(vmul_vv_w, 4)
-GEN_VEXT_VV(vmul_vv_d, 8)
+GEN_VEXT_VV_ROWS(vmul_vv_b, 1, DO_MUL)
+GEN_VEXT_VV_ROWS(vmul_vv_h, 2, DO_MUL)
+GEN_VEXT_VV_ROWS(vmul_vv_w, 4, DO_MUL)
+GEN_VEXT_VV_ROWS(vmul_vv_d, 8, DO_MUL)
 
 static int8_t do_mulh_b(int8_t s2, int8_t s1)
 {
@@ -1806,10 +2424,10 @@ RVVCALL(OPIVX2, vmulhsu_vx_b, OP_SUS_B, H1, H1, do_mulhsu_b)
 RVVCALL(OPIVX2, vmulhsu_vx_h, OP_SUS_H, H2, H2, do_mulhsu_h)
 RVVCALL(OPIVX2, vmulhsu_vx_w, OP_SUS_W, H4, H4, do_mulhsu_w)
 RVVCALL(OPIVX2, vmulhsu_vx_d, OP_SUS_D, H8, H8, do_mulhsu_d)
-GEN_VEXT_VX(vmul_vx_b, 1)
-GEN_VEXT_VX(vmul_vx_h, 2)
-GEN_VEXT_VX(vmul_vx_w, 4)
-GEN_VEXT_VX(vmul_vx_d, 8)
+GEN_VEXT_VX_ROWS(vmul_vx_b, 1, DO_MUL)
+GEN_VEXT_VX_ROWS(vmul_vx_h, 2, DO_MUL)
+GEN_VEXT_VX_ROWS(vmul_vx_w, 4, DO_MUL)
+GEN_VEXT_VX_ROWS(vmul_vx_d, 8, DO_MUL)
 GEN_VEXT_VX(vmulh_vx_b, 1)
 GEN_VEXT_VX(vmulh_vx_h, 2)
 GEN_VEXT_VX(vmulh_vx_w, 4)
@@ -2082,13 +2700,16 @@ void HELPER(NAME)(void *vd, void *vs1, CPURISCVState *env,           \
                                                                      \
     VSTART_CHECK_EARLY_EXIT(env, vl);                                \
                                                                      \
-    for (i = env->vstart; i < vl; i++) {                             \
-        ETYPE s1 = *((ETYPE *)vs1 + H(i));                           \
-        *((ETYPE *)vd + H(i)) = s1;                                  \
+    VEXT_FOR_LANES(l, env, desc, vd, vs1) {                          \
+        for (i = env->vstart; i < vl; i++) {                         \
+            ETYPE s1 = *((ETYPE *)vs1 + H(i));                       \
+            *((ETYPE *)vd + H(i)) = s1;                              \
+        }                                                            \
+        env->vstart = 0;                                             \
+        /* set tail elements to 1s */                                \
+        vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);     \
     }                                                                \
     env->vstart = 0;                                                 \
-    /* set tail elements to 1s */                                    \
-    vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);         \
 }
 
 GEN_VEXT_VMV_VV(vmv_v_v_b, int8_t,  H1)
@@ -2108,12 +2729,15 @@ void HELPER(NAME)(void *vd, uint64_t s1, CPURISCVState *env,         \
                                                                      \
     VSTART_CHECK_EARLY_EXIT(env, vl);                                \
                                                                      \
-    for (i = env->vstart; i < vl; i++) {                             \
-        *((ETYPE *)vd + H(i)) = (ETYPE)s1;                           \
+    VEXT_FOR_LANES(l, env, desc, vd) {                               \
+        for (i = env->vstart; i < vl; i++) {                         \
+            *((ETYPE *)vd + H(i)) = (ETYPE)s1;                       \
+        }                                                            \
+        env->vstart = 0;                                             \
+        /* set tail elements to 1s */                                \
+        vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);     \
     }                                                                \
     env->vstart = 0;                                                 \
-    /* set tail elements to 1s */                                    \
-    vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);         \
 }
 
 GEN_VEXT_VMV_VX(vmv_v_x_b, int8_t,  H1)
@@ -2121,7 +2745,25 @@ GEN_VEXT_VMV_VX(vmv_v_x_h, int16_t, H2)
 GEN_VEXT_VMV_VX(vmv_v_x_w, int32_t, H4)
 GEN_VEXT_VMV_VX(vmv_v_x_d, int64_t, H8)
 
-#define GEN_VEXT_VMERGE_VV(NAME, ETYPE, H)                           \
+#define PYTORCHSIM_LBITS_1 ((pytorchsim_v1){ 0 })
+#define PYTORCHSIM_LBITS_2 ((pytorchsim_v2){ 1, 2, 4, 8, 16, 32, 64, 128 })
+#define PYTORCHSIM_LBITS_4 ((pytorchsim_v4){ 1, 2, 4, 8 })
+#define PYTORCHSIM_LBITS_8 ((pytorchsim_v8){ 1, 2 })
+
+#define PYTORCHSIM_MERGE_VEC(ESZ, d, a, b, m, j, e)                          \
+    for (; ESZ > 1 && (j) + 16 / ESZ <= (e); (j) += 16 / ESZ) {              \
+        pytorchsim_v##ESZ va_, vb_, k_;                                      \
+                                                                             \
+        k_ = ((pytorchsim_v##ESZ){ 0 } + (PYTORCHSIM_ET_##ESZ)((m) >> (j))) &  \
+             PYTORCHSIM_LBITS_##ESZ;                                         \
+        k_ = (pytorchsim_v##ESZ)(k_ != 0);                                   \
+        memcpy(&va_, (a) + (j), 16);                                         \
+        memcpy(&vb_, (b) + (j), 16);                                         \
+        va_ = (va_ & k_) | (vb_ & ~k_);                                      \
+        memcpy((d) + (j), &va_, 16);                                         \
+    }
+
+#define GEN_VEXT_VMERGE_VV(NAME, ETYPE, H, ESZ)                      \
 void HELPER(NAME)(void *vd, void *v0, void *vs1, void *vs2,          \
                   CPURISCVState *env, uint32_t desc)                 \
 {                                                                    \
@@ -2133,19 +2775,54 @@ void HELPER(NAME)(void *vd, void *v0, void *vs1, void *vs2,          \
                                                                      \
     VSTART_CHECK_EARLY_EXIT(env, vl);                                \
                                                                      \
-    for (i = env->vstart; i < vl; i++) {                             \
-        ETYPE *vt = (!vext_elem_mask(v0, i) ? vs2 : vs1);            \
-        *((ETYPE *)vd + H(i)) = *(vt + H(i));                        \
+    if (!HOST_BIG_ENDIAN && env->vstart == 0 && !vta && ESZ > 1 &&   \
+        vl * ESZ == PYTORCHSIM_ROW_BYTES) {                          \
+        VEXT_FOR_LANES_NOVS(l, env, desc, vd, v0, vs1, vs2) {        \
+            ETYPE *d = vd, *a = vs1, *b = vs2;                       \
+            uint64_t m = *(uint64_t *)v0;                            \
+            uint32_t j = 0;                                          \
+            PYTORCHSIM_MERGE_VEC(ESZ, d, a, b, m, j,                 \
+                                 PYTORCHSIM_ROW_BYTES / ESZ);        \
+        }                                                            \
+        return;                                                      \
+    }                                                                \
+    if (!HOST_BIG_ENDIAN && env->vstart == 0 && !vta) {              \
+        VEXT_FOR_LANES_NOVS(l, env, desc, vd, v0, vs1, vs2) {        \
+            ETYPE *d = vd, *a = vs1, *b = vs2;                       \
+            for (i = 0; i < vl; i += 64) {                           \
+                uint64_t m = ((uint64_t *)v0)[i / 64];               \
+                uint32_t e = MIN(vl - i, 64), j = 0;                 \
+                PYTORCHSIM_MERGE_VEC(ESZ, d + i, a + i, b + i, m, j, e); \
+                for (; j + 8 <= e; j += 8) {                         \
+                    _Pragma("GCC unroll 8")                          \
+                    for (uint32_t k = 0; k < 8; k++) {               \
+                        uint32_t x = H(i + j + k);                   \
+                        d[x] = (m >> (j + k)) & 1 ? a[x] : b[x];     \
+                    }                                                \
+                }                                                    \
+                for (; j < e; j++) {                                 \
+                    d[H(i + j)] = (m >> j) & 1 ? a[H(i + j)] : b[H(i + j)]; \
+                }                                                    \
+            }                                                        \
+        }                                                            \
+        return;                                                      \
+    }                                                                \
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs1, vs2) {                 \
+        for (i = env->vstart; i < vl; i++) {                         \
+            ETYPE *vt = (!vext_elem_mask(v0, i) ? vs2 : vs1);        \
+            *((ETYPE *)vd + H(i)) = *(vt + H(i));                    \
+        }                                                            \
+        env->vstart = 0;                                             \
+        /* set tail elements to 1s */                                \
+        vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);     \
     }                                                                \
     env->vstart = 0;                                                 \
-    /* set tail elements to 1s */                                    \
-    vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);         \
 }
 
-GEN_VEXT_VMERGE_VV(vmerge_vvm_b, int8_t,  H1)
-GEN_VEXT_VMERGE_VV(vmerge_vvm_h, int16_t, H2)
-GEN_VEXT_VMERGE_VV(vmerge_vvm_w, int32_t, H4)
-GEN_VEXT_VMERGE_VV(vmerge_vvm_d, int64_t, H8)
+GEN_VEXT_VMERGE_VV(vmerge_vvm_b, int8_t,  H1, 1)
+GEN_VEXT_VMERGE_VV(vmerge_vvm_h, int16_t, H2, 2)
+GEN_VEXT_VMERGE_VV(vmerge_vvm_w, int32_t, H4, 4)
+GEN_VEXT_VMERGE_VV(vmerge_vvm_d, int64_t, H8, 8)
 
 #define GEN_VEXT_VMERGE_VX(NAME, ETYPE, H)                           \
 void HELPER(NAME)(void *vd, void *v0, target_ulong s1,               \
@@ -2159,15 +2836,18 @@ void HELPER(NAME)(void *vd, void *v0, target_ulong s1,               \
                                                                      \
     VSTART_CHECK_EARLY_EXIT(env, vl);                                \
                                                                      \
-    for (i = env->vstart; i < vl; i++) {                             \
-        ETYPE s2 = *((ETYPE *)vs2 + H(i));                           \
-        ETYPE d = (!vext_elem_mask(v0, i) ? s2 :                     \
-                   (ETYPE)(target_long)s1);                          \
-        *((ETYPE *)vd + H(i)) = d;                                   \
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs2) {                      \
+        for (i = env->vstart; i < vl; i++) {                         \
+            ETYPE s2 = *((ETYPE *)vs2 + H(i));                       \
+            ETYPE d = (!vext_elem_mask(v0, i) ? s2 :                 \
+                       (ETYPE)(target_long)s1);                      \
+            *((ETYPE *)vd + H(i)) = d;                               \
+        }                                                            \
+        env->vstart = 0;                                             \
+        /* set tail elements to 1s */                                \
+        vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);     \
     }                                                                \
     env->vstart = 0;                                                 \
-    /* set tail elements to 1s */                                    \
-    vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);         \
 }
 
 GEN_VEXT_VMERGE_VX(vmerge_vxm_b, int8_t,  H1)
@@ -2200,17 +2880,24 @@ do_##NAME(void *vd, void *vs1, void *vs2, int i,                    \
 
 static inline void
 vext_vv_rm_1(void *vd, void *v0, void *vs1, void *vs2,
-             CPURISCVState *env,
+             CPURISCVState *env, uint32_t desc,
              uint32_t vl, uint32_t vm, int vxrm,
              opivv2_rm_fn *fn, uint32_t vma, uint32_t esz)
 {
-    for (uint32_t i = env->vstart; i < vl; i++) {
-        if (!vm && !vext_elem_mask(v0, i)) {
-            /* set masked-off elements to 1s */
-            vext_set_elems_1s(vd, vma, i * esz, (i + 1) * esz);
-            continue;
+    uint32_t total_elems = vext_get_total_elems(env, desc, esz);
+    uint32_t vta = vext_vta(desc);
+
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs1, vs2) {
+        for (uint32_t i = env->vstart; i < vl; i++) {
+            if (!vm && !vext_elem_mask(v0, i)) {
+                /* set masked-off elements to 1s */
+                vext_set_elems_1s(vd, vma, i * esz, (i + 1) * esz);
+                continue;
+            }
+            fn(vd, vs1, vs2, i, env, vxrm);
         }
-        fn(vd, vs1, vs2, i, env, vxrm);
+        /* set tail elements to 1s */
+        vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);
     }
     env->vstart = 0;
 }
@@ -2223,8 +2910,6 @@ vext_vv_rm_2(void *vd, void *v0, void *vs1, void *vs2,
 {
     uint32_t vm = vext_vm(desc);
     uint32_t vl = env->vl;
-    uint32_t total_elems = vext_get_total_elems(env, desc, esz);
-    uint32_t vta = vext_vta(desc);
     uint32_t vma = vext_vma(desc);
 
     VSTART_CHECK_EARLY_EXIT(env, vl);
@@ -2232,23 +2917,21 @@ vext_vv_rm_2(void *vd, void *v0, void *vs1, void *vs2,
     switch (env->vxrm) {
     case 0: /* rnu */
         vext_vv_rm_1(vd, v0, vs1, vs2,
-                     env, vl, vm, 0, fn, vma, esz);
+                     env, desc, vl, vm, 0, fn, vma, esz);
         break;
     case 1: /* rne */
         vext_vv_rm_1(vd, v0, vs1, vs2,
-                     env, vl, vm, 1, fn, vma, esz);
+                     env, desc, vl, vm, 1, fn, vma, esz);
         break;
     case 2: /* rdn */
         vext_vv_rm_1(vd, v0, vs1, vs2,
-                     env, vl, vm, 2, fn, vma, esz);
+                     env, desc, vl, vm, 2, fn, vma, esz);
         break;
     default: /* rod */
         vext_vv_rm_1(vd, v0, vs1, vs2,
-                     env, vl, vm, 3, fn, vma, esz);
+                     env, desc, vl, vm, 3, fn, vma, esz);
         break;
     }
-    /* set tail elements to 1s */
-    vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);
 }
 
 /* generate helpers for fixed point instructions with OPIVV format */
@@ -2327,17 +3010,24 @@ do_##NAME(void *vd, target_long s1, void *vs2, int i,               \
 
 static inline void
 vext_vx_rm_1(void *vd, void *v0, target_long s1, void *vs2,
-             CPURISCVState *env,
+             CPURISCVState *env, uint32_t desc,
              uint32_t vl, uint32_t vm, int vxrm,
              opivx2_rm_fn *fn, uint32_t vma, uint32_t esz)
 {
-    for (uint32_t i = env->vstart; i < vl; i++) {
-        if (!vm && !vext_elem_mask(v0, i)) {
-            /* set masked-off elements to 1s */
-            vext_set_elems_1s(vd, vma, i * esz, (i + 1) * esz);
-            continue;
+    uint32_t total_elems = vext_get_total_elems(env, desc, esz);
+    uint32_t vta = vext_vta(desc);
+
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs2) {
+        for (uint32_t i = env->vstart; i < vl; i++) {
+            if (!vm && !vext_elem_mask(v0, i)) {
+                /* set masked-off elements to 1s */
+                vext_set_elems_1s(vd, vma, i * esz, (i + 1) * esz);
+                continue;
+            }
+            fn(vd, s1, vs2, i, env, vxrm);
         }
-        fn(vd, s1, vs2, i, env, vxrm);
+        /* set tail elements to 1s */
+        vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);
     }
     env->vstart = 0;
 }
@@ -2350,8 +3040,6 @@ vext_vx_rm_2(void *vd, void *v0, target_long s1, void *vs2,
 {
     uint32_t vm = vext_vm(desc);
     uint32_t vl = env->vl;
-    uint32_t total_elems = vext_get_total_elems(env, desc, esz);
-    uint32_t vta = vext_vta(desc);
     uint32_t vma = vext_vma(desc);
 
     VSTART_CHECK_EARLY_EXIT(env, vl);
@@ -2359,23 +3047,21 @@ vext_vx_rm_2(void *vd, void *v0, target_long s1, void *vs2,
     switch (env->vxrm) {
     case 0: /* rnu */
         vext_vx_rm_1(vd, v0, s1, vs2,
-                     env, vl, vm, 0, fn, vma, esz);
+                     env, desc, vl, vm, 0, fn, vma, esz);
         break;
     case 1: /* rne */
         vext_vx_rm_1(vd, v0, s1, vs2,
-                     env, vl, vm, 1, fn, vma, esz);
+                     env, desc, vl, vm, 1, fn, vma, esz);
         break;
     case 2: /* rdn */
         vext_vx_rm_1(vd, v0, s1, vs2,
-                     env, vl, vm, 2, fn, vma, esz);
+                     env, desc, vl, vm, 2, fn, vma, esz);
         break;
     default: /* rod */
         vext_vx_rm_1(vd, v0, s1, vs2,
-                     env, vl, vm, 3, fn, vma, esz);
+                     env, desc, vl, vm, 3, fn, vma, esz);
         break;
     }
-    /* set tail elements to 1s */
-    vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);
 }
 
 /* generate helpers for fixed point instructions with OPIVX format */
@@ -3132,19 +3818,22 @@ void HELPER(NAME)(void *vd, void *v0, void *vs1,          \
                                                           \
     VSTART_CHECK_EARLY_EXIT(env, vl);                     \
                                                           \
-    for (i = env->vstart; i < vl; i++) {                  \
-        if (!vm && !vext_elem_mask(v0, i)) {              \
-            /* set masked-off elements to 1s */           \
-            vext_set_elems_1s(vd, vma, i * ESZ,           \
-                              (i + 1) * ESZ);             \
-            continue;                                     \
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs1, vs2) {      \
+        for (i = env->vstart; i < vl; i++) {              \
+            if (!vm && !vext_elem_mask(v0, i)) {          \
+                /* set masked-off elements to 1s */       \
+                vext_set_elems_1s(vd, vma, i * ESZ,       \
+                                  (i + 1) * ESZ);         \
+                continue;                                 \
+            }                                             \
+            do_##NAME(vd, vs1, vs2, i, env);              \
         }                                                 \
-        do_##NAME(vd, vs1, vs2, i, env);                  \
+        env->vstart = 0;                                  \
+        /* set tail elements to 1s */                     \
+        vext_set_elems_1s(vd, vta, vl * ESZ,              \
+                          total_elems * ESZ);             \
     }                                                     \
     env->vstart = 0;                                      \
-    /* set tail elements to 1s */                         \
-    vext_set_elems_1s(vd, vta, vl * ESZ,                  \
-                      total_elems * ESZ);                 \
 }
 
 RVVCALL(OPFVV2, vfadd_vv_h, OP_UUU_H, H2, H2, H2, float16_add)
@@ -3177,19 +3866,22 @@ void HELPER(NAME)(void *vd, void *v0, uint64_t s1,        \
                                                           \
     VSTART_CHECK_EARLY_EXIT(env, vl);                     \
                                                           \
-    for (i = env->vstart; i < vl; i++) {                  \
-        if (!vm && !vext_elem_mask(v0, i)) {              \
-            /* set masked-off elements to 1s */           \
-            vext_set_elems_1s(vd, vma, i * ESZ,           \
-                              (i + 1) * ESZ);             \
-            continue;                                     \
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs2) {           \
+        for (i = env->vstart; i < vl; i++) {              \
+            if (!vm && !vext_elem_mask(v0, i)) {          \
+                /* set masked-off elements to 1s */       \
+                vext_set_elems_1s(vd, vma, i * ESZ,       \
+                                  (i + 1) * ESZ);         \
+                continue;                                 \
+            }                                             \
+            do_##NAME(vd, s1, vs2, i, env);               \
         }                                                 \
-        do_##NAME(vd, s1, vs2, i, env);                   \
+        env->vstart = 0;                                  \
+        /* set tail elements to 1s */                     \
+        vext_set_elems_1s(vd, vta, vl * ESZ,              \
+                          total_elems * ESZ);             \
     }                                                     \
     env->vstart = 0;                                      \
-    /* set tail elements to 1s */                         \
-    vext_set_elems_1s(vd, vta, vl * ESZ,                  \
-                      total_elems * ESZ);                 \
 }
 
 RVVCALL(OPFVF2, vfadd_vf_h, OP_UUU_H, H2, H2, float16_add)
@@ -3765,21 +4457,24 @@ void HELPER(NAME)(void *vd, void *v0, void *vs2,       \
                                                        \
     VSTART_CHECK_EARLY_EXIT(env, vl);                  \
                                                        \
-    if (vl == 0) {                                     \
-        return;                                        \
-    }                                                  \
-    for (i = env->vstart; i < vl; i++) {               \
-        if (!vm && !vext_elem_mask(v0, i)) {           \
-            /* set masked-off elements to 1s */        \
-            vext_set_elems_1s(vd, vma, i * ESZ,        \
-                              (i + 1) * ESZ);          \
-            continue;                                  \
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs2) {        \
+        if (vl == 0) {                                 \
+            return;                                    \
         }                                              \
-        do_##NAME(vd, vs2, i, env);                    \
+        for (i = env->vstart; i < vl; i++) {           \
+            if (!vm && !vext_elem_mask(v0, i)) {       \
+                /* set masked-off elements to 1s */    \
+                vext_set_elems_1s(vd, vma, i * ESZ,    \
+                                  (i + 1) * ESZ);      \
+                continue;                              \
+            }                                          \
+            do_##NAME(vd, vs2, i, env);                \
+        }                                              \
+        env->vstart = 0;                               \
+        vext_set_elems_1s(vd, vta, vl * ESZ,           \
+                          total_elems * ESZ);          \
     }                                                  \
     env->vstart = 0;                                   \
-    vext_set_elems_1s(vd, vta, vl * ESZ,               \
-                      total_elems * ESZ);              \
 }
 
 RVVCALL(OPFVV1, vfsqrt_v_h, OP_UU_H, H2, H2, float16_sqrt)
@@ -4288,29 +4983,32 @@ void HELPER(NAME)(void *vd, void *v0, void *vs1, void *vs2,   \
                                                               \
     VSTART_CHECK_EARLY_EXIT(env, vl);                         \
                                                               \
-    for (i = env->vstart; i < vl; i++) {                      \
-        ETYPE s1 = *((ETYPE *)vs1 + H(i));                    \
-        ETYPE s2 = *((ETYPE *)vs2 + H(i));                    \
-        if (!vm && !vext_elem_mask(v0, i)) {                  \
-            /* set masked-off elements to 1s */               \
-            if (vma) {                                        \
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs1, vs2) {          \
+        for (i = env->vstart; i < vl; i++) {                  \
+            ETYPE s1 = *((ETYPE *)vs1 + H(i));                \
+            ETYPE s2 = *((ETYPE *)vs2 + H(i));                \
+            if (!vm && !vext_elem_mask(v0, i)) {              \
+                /* set masked-off elements to 1s */           \
+                if (vma) {                                    \
+                    vext_set_elem_mask(vd, i, 1);             \
+                }                                             \
+                continue;                                     \
+            }                                                 \
+            vext_set_elem_mask(vd, i,                         \
+                               DO_OP(s2, s1, &env->fp_status)); \
+        }                                                     \
+        env->vstart = 0;                                      \
+        /*
+         * mask destination register are always tail-agnostic
+         * set tail elements to 1s
+         */                                                   \
+        if (vta_all_1s) {                                     \
+            for (; i < total_elems; i++) {                    \
                 vext_set_elem_mask(vd, i, 1);                 \
             }                                                 \
-            continue;                                         \
         }                                                     \
-        vext_set_elem_mask(vd, i,                             \
-                           DO_OP(s2, s1, &env->fp_status));   \
     }                                                         \
     env->vstart = 0;                                          \
-    /*
-     * mask destination register are always tail-agnostic
-     * set tail elements to 1s
-     */                                                       \
-    if (vta_all_1s) {                                         \
-        for (; i < total_elems; i++) {                        \
-            vext_set_elem_mask(vd, i, 1);                     \
-        }                                                     \
-    }                                                         \
 }
 
 GEN_VEXT_CMP_VV_ENV(vmfeq_vv_h, uint16_t, H2, float16_eq_quiet)
@@ -4330,28 +5028,31 @@ void HELPER(NAME)(void *vd, void *v0, uint64_t s1, void *vs2,       \
                                                                     \
     VSTART_CHECK_EARLY_EXIT(env, vl);                               \
                                                                     \
-    for (i = env->vstart; i < vl; i++) {                            \
-        ETYPE s2 = *((ETYPE *)vs2 + H(i));                          \
-        if (!vm && !vext_elem_mask(v0, i)) {                        \
-            /* set masked-off elements to 1s */                     \
-            if (vma) {                                              \
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs2) {                     \
+        for (i = env->vstart; i < vl; i++) {                        \
+            ETYPE s2 = *((ETYPE *)vs2 + H(i));                      \
+            if (!vm && !vext_elem_mask(v0, i)) {                    \
+                /* set masked-off elements to 1s */                 \
+                if (vma) {                                          \
+                    vext_set_elem_mask(vd, i, 1);                   \
+                }                                                   \
+                continue;                                           \
+            }                                                       \
+            vext_set_elem_mask(vd, i,                               \
+                               DO_OP(s2, (ETYPE)s1, &env->fp_status)); \
+        }                                                           \
+        env->vstart = 0;                                            \
+        /*
+         * mask destination register are always tail-agnostic
+         * set tail elements to 1s
+         */                                                         \
+        if (vta_all_1s) {                                           \
+            for (; i < total_elems; i++) {                          \
                 vext_set_elem_mask(vd, i, 1);                       \
             }                                                       \
-            continue;                                               \
         }                                                           \
-        vext_set_elem_mask(vd, i,                                   \
-                           DO_OP(s2, (ETYPE)s1, &env->fp_status));  \
     }                                                               \
     env->vstart = 0;                                                \
-    /*
-     * mask destination register are always tail-agnostic
-     * set tail elements to 1s
-     */                                                             \
-    if (vta_all_1s) {                                               \
-        for (; i < total_elems; i++) {                              \
-            vext_set_elem_mask(vd, i, 1);                           \
-        }                                                           \
-    }                                                               \
 }
 
 GEN_VEXT_CMP_VF(vmfeq_vf_h, uint16_t, H2, float16_eq_quiet)
@@ -4525,14 +5226,17 @@ void HELPER(NAME)(void *vd, void *v0, uint64_t s1, void *vs2, \
                                                               \
     VSTART_CHECK_EARLY_EXIT(env, vl);                         \
                                                               \
-    for (i = env->vstart; i < vl; i++) {                      \
-        ETYPE s2 = *((ETYPE *)vs2 + H(i));                    \
-        *((ETYPE *)vd + H(i)) =                               \
-            (!vm && !vext_elem_mask(v0, i) ? s2 : s1);        \
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs2) {               \
+        for (i = env->vstart; i < vl; i++) {                  \
+            ETYPE s2 = *((ETYPE *)vs2 + H(i));                \
+            *((ETYPE *)vd + H(i)) =                           \
+                (!vm && !vext_elem_mask(v0, i) ? s2 : s1);    \
+        }                                                     \
+        env->vstart = 0;                                      \
+        /* set tail elements to 1s */                         \
+        vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz); \
     }                                                         \
     env->vstart = 0;                                          \
-    /* set tail elements to 1s */                             \
-    vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);  \
 }
 
 GEN_VFMERGE_VF(vfmerge_vfm_h, int16_t, H2)
@@ -4678,6 +5382,15 @@ GEN_VEXT_V_ENV(vfncvtbf16_f_f_w, 2)
  * Vector Reduction Operations
  */
 /* Vector Single-Width Integer Reduction Instructions */
+#define PYTORCHSIM_RED_N(T) (16 / sizeof(T))
+#define PYTORCHSIM_VDO_ADD(a, b) ((a) + (b))
+#define PYTORCHSIM_VDO_AND(a, b) ((a) & (b))
+#define PYTORCHSIM_VDO_OR(a, b)  ((a) | (b))
+#define PYTORCHSIM_VDO_XOR(a, b) ((a) ^ (b))
+#define PYTORCHSIM_VDO_MAX(a, b)                                              \
+    ({ typeof(a) m_ = (typeof(a))((a) >= (b)); ((a) & m_) | ((b) & ~m_); })
+#define PYTORCHSIM_VDO_MIN(a, b)                                              \
+    ({ typeof(a) m_ = (typeof(a))((a) >= (b)); ((b) & m_) | ((a) & ~m_); })
 #define GEN_VEXT_RED(NAME, TD, TS2, HD, HS2, OP)          \
 void HELPER(NAME)(void *vd, void *v0, void *vs1,          \
                   void *vs2, CPURISCVState *env,          \
@@ -4689,23 +5402,74 @@ void HELPER(NAME)(void *vd, void *v0, void *vs1,          \
     uint32_t vlenb = simd_maxsz(desc);                    \
     uint32_t vta = vext_vta(desc);                        \
     uint32_t i;                                           \
-    TD s1 =  *((TD *)vs1 + HD(0));                        \
+    TD s1;                                                \
                                                           \
     VSTART_CHECK_EARLY_EXIT(env, vl);                     \
                                                           \
-    for (i = env->vstart; i < vl; i++) {                  \
-        TS2 s2 = *((TS2 *)vs2 + HS2(i));                  \
-        if (!vm && !vext_elem_mask(v0, i)) {              \
-            continue;                                     \
+    if (!HOST_BIG_ENDIAN && env->vstart == 0 && vm && !vta && \
+        sizeof(TD) == sizeof(TS2) &&                      \
+        vl % PYTORCHSIM_RED_N(TD) == 0) {                 \
+        typedef TD rv_ __attribute__((vector_size(16)));  \
+        VEXT_FOR_LANES_NOVS(l, env, desc, vd, v0, vs1, vs2) { \
+            const uint8_t *e = (const uint8_t *)vs2;      \
+            rv_ acc, x;                                   \
+            TD r;                                         \
+            memcpy(&acc, e, 16);                          \
+            if (vl * sizeof(TD) == PYTORCHSIM_ROW_BYTES) { \
+                memcpy(&x, e + 16, 16);                   \
+                acc = glue(PYTORCHSIM_V, OP)(acc, x);     \
+            } else {                                      \
+                for (i = PYTORCHSIM_RED_N(TD); i < vl;    \
+                     i += PYTORCHSIM_RED_N(TD)) {         \
+                    memcpy(&x, e + i * sizeof(TD), 16);   \
+                    acc = glue(PYTORCHSIM_V, OP)(acc, x); \
+                }                                         \
+            }                                             \
+            r = OP(*((TD *)vs1 + HD(0)), acc[0]);         \
+            for (uint32_t k = 1; k < PYTORCHSIM_RED_N(TD); k++) { \
+                r = OP(r, acc[k]);                        \
+            }                                             \
+            *((TD *)vd + HD(0)) = r;                      \
         }                                                 \
-        s1 = OP(s1, (TD)s2);                              \
+        return;                                           \
     }                                                     \
-    if (vl > 0) {                                         \
-        *((TD *)vd + HD(0)) = s1;                         \
+    if (!HOST_BIG_ENDIAN && env->vstart == 0 && vm && !vta) { \
+        VEXT_FOR_LANES_NOVS(l, env, desc, vd, v0, vs1, vs2) { \
+            TS2 *e = (TS2 *)vs2;                          \
+            TD r = OP(*((TD *)vs1 + HD(0)), (TD)e[HS2(0)]); \
+            TD q;                                         \
+            if (vl > 1) {                                 \
+                q = e[HS2(1)];                            \
+                for (i = 2; i + 1 < vl; i += 2) {         \
+                    r = OP(r, (TD)e[HS2(i)]);             \
+                    q = OP(q, (TD)e[HS2(i + 1)]);         \
+                }                                         \
+                if (i < vl) {                             \
+                    r = OP(r, (TD)e[HS2(i)]);             \
+                }                                         \
+                r = OP(r, q);                             \
+            }                                             \
+            *((TD *)vd + HD(0)) = r;                      \
+        }                                                 \
+        return;                                           \
+    }                                                     \
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs1, vs2) {      \
+        s1 = *((TD *)vs1 + HD(0));                        \
+        for (i = env->vstart; i < vl; i++) {              \
+            TS2 s2 = *((TS2 *)vs2 + HS2(i));              \
+            if (!vm && !vext_elem_mask(v0, i)) {          \
+                continue;                                 \
+            }                                             \
+            s1 = OP(s1, (TD)s2);                          \
+        }                                                 \
+        if (vl > 0) {                                     \
+            *((TD *)vd + HD(0)) = s1;                     \
+        }                                                 \
+        env->vstart = 0;                                  \
+        /* set tail elements to 1s */                     \
+        vext_set_elems_1s(vd, vta, esz, vlenb);           \
     }                                                     \
     env->vstart = 0;                                      \
-    /* set tail elements to 1s */                         \
-    vext_set_elems_1s(vd, vta, esz, vlenb);               \
 }
 
 /* vd[0] = sum(vs1[0], vs2[*]) */
@@ -4779,23 +5543,27 @@ void HELPER(NAME)(void *vd, void *v0, void *vs1,           \
     uint32_t vlenb = simd_maxsz(desc);                     \
     uint32_t vta = vext_vta(desc);                         \
     uint32_t i;                                            \
-    TD s1 =  *((TD *)vs1 + HD(0));                         \
+    TD s1;                                                 \
                                                            \
     VSTART_CHECK_EARLY_EXIT(env, vl);                      \
                                                            \
-    for (i = env->vstart; i < vl; i++) {                   \
-        TS2 s2 = *((TS2 *)vs2 + HS2(i));                   \
-        if (!vm && !vext_elem_mask(v0, i)) {               \
-            continue;                                      \
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs1, vs2) {       \
+        s1 = *((TD *)vs1 + HD(0));                         \
+        for (i = env->vstart; i < vl; i++) {               \
+            TS2 s2 = *((TS2 *)vs2 + HS2(i));               \
+            if (!vm && !vext_elem_mask(v0, i)) {           \
+                continue;                                  \
+            }                                              \
+            s1 = OP(s1, (TD)s2, &env->fp_status);          \
         }                                                  \
-        s1 = OP(s1, (TD)s2, &env->fp_status);              \
-    }                                                      \
-    if (vl > 0) {                                          \
-        *((TD *)vd + HD(0)) = s1;                          \
+        if (vl > 0) {                                      \
+            *((TD *)vd + HD(0)) = s1;                      \
+        }                                                  \
+        env->vstart = 0;                                   \
+        /* set tail elements to 1s */                      \
+        vext_set_elems_1s(vd, vta, esz, vlenb);            \
     }                                                      \
     env->vstart = 0;                                       \
-    /* set tail elements to 1s */                          \
-    vext_set_elems_1s(vd, vta, esz, vlenb);                \
 }
 
 /* Unordered sum */
@@ -4852,28 +5620,31 @@ void HELPER(NAME)(void *vd, void *v0, void *vs1,          \
                   uint32_t desc)                          \
 {                                                         \
     uint32_t vl = env->vl;                                \
-    uint32_t total_elems = riscv_cpu_cfg(env)->vlenb << 3;\
+    uint32_t total_elems = riscv_cpu_cfg(env)->vlenb << 3; \
     uint32_t vta_all_1s = vext_vta_all_1s(desc);          \
     uint32_t i;                                           \
     int a, b;                                             \
                                                           \
     VSTART_CHECK_EARLY_EXIT(env, vl);                     \
                                                           \
-    for (i = env->vstart; i < vl; i++) {                  \
-        a = vext_elem_mask(vs1, i);                       \
-        b = vext_elem_mask(vs2, i);                       \
-        vext_set_elem_mask(vd, i, OP(b, a));              \
-    }                                                     \
-    env->vstart = 0;                                      \
-    /*
-     * mask destination register are always tail-agnostic
-     * set tail elements to 1s
-     */                                                   \
-    if (vta_all_1s) {                                     \
-        for (; i < total_elems; i++) {                    \
-            vext_set_elem_mask(vd, i, 1);                 \
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs1, vs2) {      \
+        for (i = env->vstart; i < vl; i++) {              \
+            a = vext_elem_mask(vs1, i);                   \
+            b = vext_elem_mask(vs2, i);                   \
+            vext_set_elem_mask(vd, i, OP(b, a));          \
+        }                                                 \
+        env->vstart = 0;                                  \
+        /*
+         * mask destination register are always tail-agnostic
+         * set tail elements to 1s
+         */                                               \
+        if (vta_all_1s) {                                 \
+            for (; i < total_elems; i++) {                \
+                vext_set_elem_mask(vd, i, 1);             \
+            }                                             \
         }                                                 \
     }                                                     \
+    env->vstart = 0;                                      \
 }
 
 #define DO_NAND(N, M)  (!(N & M))
@@ -4945,50 +5716,57 @@ static void vmsetm(void *vd, void *v0, void *vs2, CPURISCVState *env,
     uint32_t vta_all_1s = vext_vta_all_1s(desc);
     uint32_t vma = vext_vma(desc);
     int i;
-    bool first_mask_bit = false;
 
     VSTART_CHECK_EARLY_EXIT(env, vl);
 
-    for (i = env->vstart; i < vl; i++) {
-        if (!vm && !vext_elem_mask(v0, i)) {
-            /* set masked-off elements to 1s */
-            if (vma) {
-                vext_set_elem_mask(vd, i, 1);
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs2) {
+        bool first_mask_bit = false;
+
+        for (i = env->vstart; i < vl; i++) {
+            if (!vm && !vext_elem_mask(v0, i)) {
+                /* set masked-off elements to 1s */
+                if (vma) {
+                    vext_set_elem_mask(vd, i, 1);
+                }
+                continue;
             }
-            continue;
-        }
-        /* write a zero to all following active elements */
-        if (first_mask_bit) {
-            vext_set_elem_mask(vd, i, 0);
-            continue;
-        }
-        if (vext_elem_mask(vs2, i)) {
-            first_mask_bit = true;
-            if (type == BEFORE_FIRST) {
+            /* write a zero to all following active elements */
+            if (first_mask_bit) {
                 vext_set_elem_mask(vd, i, 0);
-            } else {
-                vext_set_elem_mask(vd, i, 1);
+                continue;
             }
-        } else {
-            if (type == ONLY_FIRST) {
-                vext_set_elem_mask(vd, i, 0);
+            if (vext_elem_mask(vs2, i)) {
+                first_mask_bit = true;
+                if (type == BEFORE_FIRST) {
+                    vext_set_elem_mask(vd, i, 0);
+                } else {
+                    vext_set_elem_mask(vd, i, 1);
+                }
             } else {
+                if (type == ONLY_FIRST) {
+                    vext_set_elem_mask(vd, i, 0);
+                } else {
+                    vext_set_elem_mask(vd, i, 1);
+                }
+            }
+        }
+        env->vstart = 0;
+        /*
+         * mask destination register are always tail-agnostic
+         * set tail elements to 1s
+         */
+        if (vta_all_1s) {
+            for (; i < total_elems; i++) {
                 vext_set_elem_mask(vd, i, 1);
             }
         }
     }
     env->vstart = 0;
-    /*
-     * mask destination register are always tail-agnostic
-     * set tail elements to 1s
-     */
-    if (vta_all_1s) {
-        for (; i < total_elems; i++) {
-            vext_set_elem_mask(vd, i, 1);
-        }
-    }
 }
 
+/*
+ * Deviation from Spike: each lane runs on its own mask (a Spike bug).
+ */
 void HELPER(vmsbf_m)(void *vd, void *v0, void *vs2, CPURISCVState *env,
                      uint32_t desc)
 {
@@ -5018,25 +5796,29 @@ void HELPER(NAME)(void *vd, void *v0, void *vs2, CPURISCVState *env,      \
     uint32_t total_elems = vext_get_total_elems(env, desc, esz);          \
     uint32_t vta = vext_vta(desc);                                        \
     uint32_t vma = vext_vma(desc);                                        \
-    uint32_t sum = 0;                                                     \
     int i;                                                                \
                                                                           \
     VSTART_CHECK_EARLY_EXIT(env, vl);                                     \
                                                                           \
-    for (i = env->vstart; i < vl; i++) {                                  \
-        if (!vm && !vext_elem_mask(v0, i)) {                              \
-            /* set masked-off elements to 1s */                           \
-            vext_set_elems_1s(vd, vma, i * esz, (i + 1) * esz);           \
-            continue;                                                     \
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs2) {                           \
+        uint32_t sum = 0;                                                 \
+                                                                          \
+        for (i = env->vstart; i < vl; i++) {                              \
+            if (!vm && !vext_elem_mask(v0, i)) {                          \
+                /* set masked-off elements to 1s */                       \
+                vext_set_elems_1s(vd, vma, i * esz, (i + 1) * esz);       \
+                continue;                                                 \
+            }                                                             \
+            *((ETYPE *)vd + H(i)) = sum;                                  \
+            if (vext_elem_mask(vs2, i)) {                                 \
+                sum++;                                                    \
+            }                                                             \
         }                                                                 \
-        *((ETYPE *)vd + H(i)) = sum;                                      \
-        if (vext_elem_mask(vs2, i)) {                                     \
-            sum++;                                                        \
-        }                                                                 \
+        env->vstart = 0;                                                  \
+        /* set tail elements to 1s */                                     \
+        vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);          \
     }                                                                     \
     env->vstart = 0;                                                      \
-    /* set tail elements to 1s */                                         \
-    vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);              \
 }
 
 GEN_VEXT_VIOTA_M(viota_m_b, uint8_t,  H1)
@@ -5058,17 +5840,20 @@ void HELPER(NAME)(void *vd, void *v0, CPURISCVState *env, uint32_t desc)  \
                                                                           \
     VSTART_CHECK_EARLY_EXIT(env, vl);                                     \
                                                                           \
-    for (i = env->vstart; i < vl; i++) {                                  \
-        if (!vm && !vext_elem_mask(v0, i)) {                              \
-            /* set masked-off elements to 1s */                           \
-            vext_set_elems_1s(vd, vma, i * esz, (i + 1) * esz);           \
-            continue;                                                     \
+    VEXT_FOR_LANES(l, env, desc, vd, v0) {                                \
+        for (i = env->vstart; i < vl; i++) {                              \
+            if (!vm && !vext_elem_mask(v0, i)) {                          \
+                /* set masked-off elements to 1s */                       \
+                vext_set_elems_1s(vd, vma, i * esz, (i + 1) * esz);       \
+                continue;                                                 \
+            }                                                             \
+            *((ETYPE *)vd + H(i)) = i;                                    \
         }                                                                 \
-        *((ETYPE *)vd + H(i)) = i;                                        \
+        env->vstart = 0;                                                  \
+        /* set tail elements to 1s */                                     \
+        vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);          \
     }                                                                     \
     env->vstart = 0;                                                      \
-    /* set tail elements to 1s */                                         \
-    vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);              \
 }
 
 GEN_VEXT_VID_V(vid_v_b, uint8_t,  H1)
@@ -5096,17 +5881,29 @@ void HELPER(NAME)(void *vd, void *v0, target_ulong s1, void *vs2,         \
     VSTART_CHECK_EARLY_EXIT(env, vl);                                     \
                                                                           \
     i_min = MAX(env->vstart, offset);                                     \
-    for (i = i_min; i < vl; i++) {                                        \
-        if (!vm && !vext_elem_mask(v0, i)) {                              \
-            /* set masked-off elements to 1s */                           \
-            vext_set_elems_1s(vd, vma, i * esz, (i + 1) * esz);           \
-            continue;                                                     \
+    if (!HOST_BIG_ENDIAN && env->vstart == 0 && vm && !vta) {             \
+        VEXT_FOR_LANES_NOVS(l, env, desc, vd, v0, vs2) {                  \
+            for (i = i_min; i < vl; i++) {                                \
+                *((ETYPE *)vd + H(i)) =                                   \
+                    *((ETYPE *)vs2 + H(i - offset));                      \
+            }                                                             \
         }                                                                 \
-        *((ETYPE *)vd + H(i)) = *((ETYPE *)vs2 + H(i - offset));          \
+        return;                                                           \
+    }                                                                     \
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs2) {                           \
+        for (i = i_min; i < vl; i++) {                                    \
+            if (!vm && !vext_elem_mask(v0, i)) {                          \
+                /* set masked-off elements to 1s */                       \
+                vext_set_elems_1s(vd, vma, i * esz, (i + 1) * esz);       \
+                continue;                                                 \
+            }                                                             \
+            *((ETYPE *)vd + H(i)) = *((ETYPE *)vs2 + H(i - offset));      \
+        }                                                                 \
+        env->vstart = 0;                                                  \
+        /* set tail elements to 1s */                                     \
+        vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);          \
     }                                                                     \
     env->vstart = 0;                                                      \
-    /* set tail elements to 1s */                                         \
-    vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);              \
 }
 
 /* vslideup.vx vd, vs2, rs1, vm # vd[i+rs1] = vs2[i] */
@@ -5132,26 +5929,41 @@ void HELPER(NAME)(void *vd, void *v0, target_ulong s1, void *vs2,         \
                                                                           \
     i_min = MIN(s1 < vlmax ? vlmax - s1 : 0, vl);                         \
     i_max = MAX(i_min, env->vstart);                                      \
-    for (i = env->vstart; i < i_max; ++i) {                               \
-        if (!vm && !vext_elem_mask(v0, i)) {                              \
-            /* set masked-off elements to 1s */                           \
-            vext_set_elems_1s(vd, vma, i * esz, (i + 1) * esz);           \
-            continue;                                                     \
+    if (!HOST_BIG_ENDIAN && env->vstart == 0 && vm && !vta) {             \
+        VEXT_FOR_LANES_NOVS(l, env, desc, vd, v0, vs2) {                  \
+            for (i = 0; i < i_max; ++i) {                                 \
+                *((ETYPE *)vd + H(i)) =                                   \
+                    *((ETYPE *)vs2 + H(i + s1));                          \
+            }                                                             \
+            for (i = i_max; i < vl; ++i) {                                \
+                *((ETYPE *)vd + H(i)) = 0;                                \
+            }                                                             \
         }                                                                 \
-        *((ETYPE *)vd + H(i)) = *((ETYPE *)vs2 + H(i + s1));              \
+        return;                                                           \
     }                                                                     \
-                                                                          \
-    for (i = i_max; i < vl; ++i) {                                        \
-        if (!vm && !vext_elem_mask(v0, i)) {                              \
-            vext_set_elems_1s(vd, vma, i * esz, (i + 1) * esz);           \
-            continue;                                                     \
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs2) {                           \
+        for (i = env->vstart; i < i_max; ++i) {                           \
+            if (!vm && !vext_elem_mask(v0, i)) {                          \
+                /* set masked-off elements to 1s */                       \
+                vext_set_elems_1s(vd, vma, i * esz, (i + 1) * esz);       \
+                continue;                                                 \
+            }                                                             \
+            *((ETYPE *)vd + H(i)) = *((ETYPE *)vs2 + H(i + s1));          \
         }                                                                 \
-        *((ETYPE *)vd + H(i)) = 0;                                        \
-    }                                                                     \
                                                                           \
+        for (i = i_max; i < vl; ++i) {                                    \
+            if (!vm && !vext_elem_mask(v0, i)) {                          \
+                vext_set_elems_1s(vd, vma, i * esz, (i + 1) * esz);       \
+                continue;                                                 \
+            }                                                             \
+            *((ETYPE *)vd + H(i)) = 0;                                    \
+        }                                                                 \
+                                                                          \
+        env->vstart = 0;                                                  \
+        /* set tail elements to 1s */                                     \
+        vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);          \
+    }                                                                     \
     env->vstart = 0;                                                      \
-    /* set tail elements to 1s */                                         \
-    vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);              \
 }
 
 /* vslidedown.vx vd, vs2, rs1, vm # vd[i] = vs2[i+rs1] */
@@ -5176,21 +5988,24 @@ static void vslide1up_##BITWIDTH(void *vd, void *v0, uint64_t s1,           \
                                                                             \
     VSTART_CHECK_EARLY_EXIT(env, vl);                                       \
                                                                             \
-    for (i = env->vstart; i < vl; i++) {                                    \
-        if (!vm && !vext_elem_mask(v0, i)) {                                \
-            /* set masked-off elements to 1s */                             \
-            vext_set_elems_1s(vd, vma, i * esz, (i + 1) * esz);             \
-            continue;                                                       \
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs2) {                             \
+        for (i = env->vstart; i < vl; i++) {                                \
+            if (!vm && !vext_elem_mask(v0, i)) {                            \
+                /* set masked-off elements to 1s */                         \
+                vext_set_elems_1s(vd, vma, i * esz, (i + 1) * esz);         \
+                continue;                                                   \
+            }                                                               \
+            if (i == 0) {                                                   \
+                *((ETYPE *)vd + H(i)) = s1;                                 \
+            } else {                                                        \
+                *((ETYPE *)vd + H(i)) = *((ETYPE *)vs2 + H(i - 1));         \
+            }                                                               \
         }                                                                   \
-        if (i == 0) {                                                       \
-            *((ETYPE *)vd + H(i)) = s1;                                     \
-        } else {                                                            \
-            *((ETYPE *)vd + H(i)) = *((ETYPE *)vs2 + H(i - 1));             \
-        }                                                                   \
+        env->vstart = 0;                                                    \
+        /* set tail elements to 1s */                                       \
+        vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);            \
     }                                                                       \
     env->vstart = 0;                                                        \
-    /* set tail elements to 1s */                                           \
-    vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);                \
 }
 
 GEN_VEXT_VSLIE1UP(8,  H1)
@@ -5227,21 +6042,24 @@ static void vslide1down_##BITWIDTH(void *vd, void *v0, uint64_t s1,           \
                                                                               \
     VSTART_CHECK_EARLY_EXIT(env, vl);                                         \
                                                                               \
-    for (i = env->vstart; i < vl; i++) {                                      \
-        if (!vm && !vext_elem_mask(v0, i)) {                                  \
-            /* set masked-off elements to 1s */                               \
-            vext_set_elems_1s(vd, vma, i * esz, (i + 1) * esz);               \
-            continue;                                                         \
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs2) {                               \
+        for (i = env->vstart; i < vl; i++) {                                  \
+            if (!vm && !vext_elem_mask(v0, i)) {                              \
+                /* set masked-off elements to 1s */                           \
+                vext_set_elems_1s(vd, vma, i * esz, (i + 1) * esz);           \
+                continue;                                                     \
+            }                                                                 \
+            if (i == vl - 1) {                                                \
+                *((ETYPE *)vd + H(i)) = s1;                                   \
+            } else {                                                          \
+                *((ETYPE *)vd + H(i)) = *((ETYPE *)vs2 + H(i + 1));           \
+            }                                                                 \
         }                                                                     \
-        if (i == vl - 1) {                                                    \
-            *((ETYPE *)vd + H(i)) = s1;                                       \
-        } else {                                                              \
-            *((ETYPE *)vd + H(i)) = *((ETYPE *)vs2 + H(i + 1));               \
-        }                                                                     \
+        env->vstart = 0;                                                      \
+        /* set tail elements to 1s */                                         \
+        vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);              \
     }                                                                         \
     env->vstart = 0;                                                          \
-    /* set tail elements to 1s */                                             \
-    vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);                  \
 }
 
 GEN_VEXT_VSLIDE1DOWN(8,  H1)
@@ -5304,22 +6122,35 @@ void HELPER(NAME)(void *vd, void *v0, void *vs1, void *vs2,               \
                                                                           \
     VSTART_CHECK_EARLY_EXIT(env, vl);                                     \
                                                                           \
-    for (i = env->vstart; i < vl; i++) {                                  \
-        if (!vm && !vext_elem_mask(v0, i)) {                              \
-            /* set masked-off elements to 1s */                           \
-            vext_set_elems_1s(vd, vma, i * esz, (i + 1) * esz);           \
-            continue;                                                     \
+    if (!HOST_BIG_ENDIAN && env->vstart == 0 && vm && !vta) {             \
+        VEXT_FOR_LANES_NOVS(l, env, desc, vd, v0, vs1, vs2) {             \
+            for (i = 0; i < vl; i++) {                                    \
+                index = *((TS1 *)vs1 + HS1(i));                           \
+                *((TS2 *)vd + HS2(i)) = index >= vlmax ? 0 :              \
+                    *((TS2 *)vs2 + HS2(index));                           \
+            }                                                             \
         }                                                                 \
-        index = *((TS1 *)vs1 + HS1(i));                                   \
-        if (index >= vlmax) {                                             \
-            *((TS2 *)vd + HS2(i)) = 0;                                    \
-        } else {                                                          \
-            *((TS2 *)vd + HS2(i)) = *((TS2 *)vs2 + HS2(index));           \
+        return;                                                           \
+    }                                                                     \
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs1, vs2) {                      \
+        for (i = env->vstart; i < vl; i++) {                              \
+            if (!vm && !vext_elem_mask(v0, i)) {                          \
+                /* set masked-off elements to 1s */                       \
+                vext_set_elems_1s(vd, vma, i * esz, (i + 1) * esz);       \
+                continue;                                                 \
+            }                                                             \
+            index = *((TS1 *)vs1 + HS1(i));                               \
+            if (index >= vlmax) {                                         \
+                *((TS2 *)vd + HS2(i)) = 0;                                \
+            } else {                                                      \
+                *((TS2 *)vd + HS2(i)) = *((TS2 *)vs2 + HS2(index));       \
+            }                                                             \
         }                                                                 \
+        env->vstart = 0;                                                  \
+        /* set tail elements to 1s */                                     \
+        vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);          \
     }                                                                     \
     env->vstart = 0;                                                      \
-    /* set tail elements to 1s */                                         \
-    vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);              \
 }
 
 /* vd[i] = (vs1[i] >= VLMAX) ? 0 : vs2[vs1[i]]; */
@@ -5349,21 +6180,24 @@ void HELPER(NAME)(void *vd, void *v0, target_ulong s1, void *vs2,         \
                                                                           \
     VSTART_CHECK_EARLY_EXIT(env, vl);                                     \
                                                                           \
-    for (i = env->vstart; i < vl; i++) {                                  \
-        if (!vm && !vext_elem_mask(v0, i)) {                              \
-            /* set masked-off elements to 1s */                           \
-            vext_set_elems_1s(vd, vma, i * esz, (i + 1) * esz);           \
-            continue;                                                     \
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs2) {                           \
+        for (i = env->vstart; i < vl; i++) {                              \
+            if (!vm && !vext_elem_mask(v0, i)) {                          \
+                /* set masked-off elements to 1s */                       \
+                vext_set_elems_1s(vd, vma, i * esz, (i + 1) * esz);       \
+                continue;                                                 \
+            }                                                             \
+            if (index >= vlmax) {                                         \
+                *((ETYPE *)vd + H(i)) = 0;                                \
+            } else {                                                      \
+                *((ETYPE *)vd + H(i)) = *((ETYPE *)vs2 + H(index));       \
+            }                                                             \
         }                                                                 \
-        if (index >= vlmax) {                                             \
-            *((ETYPE *)vd + H(i)) = 0;                                    \
-        } else {                                                          \
-            *((ETYPE *)vd + H(i)) = *((ETYPE *)vs2 + H(index));           \
-        }                                                                 \
+        env->vstart = 0;                                                  \
+        /* set tail elements to 1s */                                     \
+        vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);          \
     }                                                                     \
     env->vstart = 0;                                                      \
-    /* set tail elements to 1s */                                         \
-    vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);              \
 }
 
 /* vd[i] = (x[rs1] >= VLMAX) ? 0 : vs2[rs1] */
@@ -5381,20 +6215,25 @@ void HELPER(NAME)(void *vd, void *v0, void *vs1, void *vs2,               \
     uint32_t esz = sizeof(ETYPE);                                         \
     uint32_t total_elems = vext_get_total_elems(env, desc, esz);          \
     uint32_t vta = vext_vta(desc);                                        \
-    uint32_t num = 0, i;                                                  \
+    uint32_t i;                                                           \
                                                                           \
     VSTART_CHECK_EARLY_EXIT(env, vl);                                     \
                                                                           \
-    for (i = env->vstart; i < vl; i++) {                                  \
-        if (!vext_elem_mask(vs1, i)) {                                    \
-            continue;                                                     \
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs1, vs2) {                      \
+        uint32_t num = 0;                                                 \
+                                                                          \
+        for (i = env->vstart; i < vl; i++) {                              \
+            if (!vext_elem_mask(vs1, i)) {                                \
+                continue;                                                 \
+            }                                                             \
+            *((ETYPE *)vd + H(num)) = *((ETYPE *)vs2 + H(i));             \
+            num++;                                                        \
         }                                                                 \
-        *((ETYPE *)vd + H(num)) = *((ETYPE *)vs2 + H(i));                 \
-        num++;                                                            \
+        env->vstart = 0;                                                  \
+        /* set tail elements to 1s */                                     \
+        vext_set_elems_1s(vd, vta, num * esz, total_elems * esz);         \
     }                                                                     \
     env->vstart = 0;                                                      \
-    /* set tail elements to 1s */                                         \
-    vext_set_elems_1s(vd, vta, num * esz, total_elems * esz);             \
 }
 
 /* Compress into vd elements of vs2 where vs1 is enabled */
@@ -5402,6 +6241,32 @@ GEN_VEXT_VCOMPRESS_VM(vcompress_vm_b, uint8_t,  H1)
 GEN_VEXT_VCOMPRESS_VM(vcompress_vm_h, uint16_t, H2)
 GEN_VEXT_VCOMPRESS_VM(vcompress_vm_w, uint32_t, H4)
 GEN_VEXT_VCOMPRESS_VM(vcompress_vm_d, uint64_t, H8)
+
+/*
+ * vmv.s.x / vfmv.s.f: element 0 of vd, run in every lane.
+ */
+void HELPER(vmv_s_x)(void *vd, uint64_t s1, CPURISCVState *env, uint32_t desc)
+{
+    VEXT_FOR_LANES(l, env, desc, vd) {
+        if (env->vl > 0 && env->vstart < env->vl) {
+            switch (FIELD_EX64(env->vtype, VTYPE, VSEW)) {
+            case MO_8:
+                *((uint8_t *)vd + H1(0)) = s1;
+                break;
+            case MO_16:
+                *((uint16_t *)vd + H2(0)) = s1;
+                break;
+            case MO_32:
+                *((uint32_t *)vd + H4(0)) = s1;
+                break;
+            default:
+                *((uint64_t *)vd + H8(0)) = s1;
+                break;
+            }
+        }
+    }
+    env->vstart = 0;
+}
 
 /* Vector Whole Register Move */
 void HELPER(vmvr_v)(void *vd, void *vs2, CPURISCVState *env, uint32_t desc)
@@ -5417,17 +6282,21 @@ void HELPER(vmvr_v)(void *vd, void *vs2, CPURISCVState *env, uint32_t desc)
         return;
     }
 
-    if (HOST_BIG_ENDIAN && i % 8 != 0) {
-        uint32_t j = ROUND_UP(i, 8);
-        memcpy((uint8_t *)vd + H1(j - 1),
-               (uint8_t *)vs2 + H1(j - 1),
-               j - i);
-        i = j;
-    }
+    VEXT_FOR_LANES(l, env, desc, vd, vs2) {
+        uint32_t k = i;
 
-    memcpy((uint8_t *)vd + H1(i),
-           (uint8_t *)vs2 + H1(i),
-           maxsz - i);
+        if (HOST_BIG_ENDIAN && k % 8 != 0) {
+            uint32_t j = ROUND_UP(k, 8);
+            memcpy((uint8_t *)vd + H1(j - 1),
+                   (uint8_t *)vs2 + H1(j - 1),
+                   j - k);
+            k = j;
+        }
+
+        memcpy((uint8_t *)vd + H1(k),
+               (uint8_t *)vs2 + H1(k),
+               maxsz - k);
+    }
 
     env->vstart = 0;
 }
@@ -5447,17 +6316,20 @@ void HELPER(NAME)(void *vd, void *v0, void *vs2,                 \
                                                                  \
     VSTART_CHECK_EARLY_EXIT(env, vl);                            \
                                                                  \
-    for (i = env->vstart; i < vl; i++) {                         \
-        if (!vm && !vext_elem_mask(v0, i)) {                     \
-            /* set masked-off elements to 1s */                  \
-            vext_set_elems_1s(vd, vma, i * esz, (i + 1) * esz);  \
-            continue;                                            \
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs2) {                  \
+        for (i = env->vstart; i < vl; i++) {                     \
+            if (!vm && !vext_elem_mask(v0, i)) {                 \
+                /* set masked-off elements to 1s */              \
+                vext_set_elems_1s(vd, vma, i * esz, (i + 1) * esz); \
+                continue;                                        \
+            }                                                    \
+            *((ETYPE *)vd + HD(i)) = *((DTYPE *)vs2 + HS1(i));   \
         }                                                        \
-        *((ETYPE *)vd + HD(i)) = *((DTYPE *)vs2 + HS1(i));       \
+        env->vstart = 0;                                         \
+        /* set tail elements to 1s */                            \
+        vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz); \
     }                                                            \
     env->vstart = 0;                                             \
-    /* set tail elements to 1s */                                \
-    vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);     \
 }
 
 GEN_VEXT_INT_EXT(vzext_vf2_h, uint16_t, uint8_t,  H2, H1)

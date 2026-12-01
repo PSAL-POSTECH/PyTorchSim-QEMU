@@ -124,7 +124,7 @@ static bool trans_vfwmaccbf16_vv(DisasContext *ctx, arg_vfwmaccbf16_vv *a)
         vext_check_dss(ctx, a->rd, a->rs1, a->rs2, a->vm) &&
         vext_check_input_eew(ctx, a->rd, sew + 1, a->rs1, sew, a->vm) &&
         vext_check_input_eew(ctx, a->rd, sew + 1, a->rs2, sew, a->vm)) {
-        uint32_t data = 0;
+        uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, ctx->is_compute_kernel);
 
         gen_set_rm_chkfrm(ctx, RISCV_FRM_DYN);
 
@@ -153,7 +153,7 @@ static bool trans_vfwmaccbf16_vf(DisasContext *ctx, arg_vfwmaccbf16_vf *a)
     if (require_rvv(ctx) && (ctx->sew == MO_16) && vext_check_isa_ill(ctx) &&
         vext_check_ds(ctx, a->rd, a->rs2, a->vm) &&
         vext_check_input_eew(ctx, a->rd, sew + 1, a->rs2, sew, a->vm)) {
-        uint32_t data = 0;
+        uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, ctx->is_compute_kernel);
 
         gen_set_rm(ctx, RISCV_FRM_DYN);
         data = FIELD_DP32(data, VDATA, VM, a->vm);

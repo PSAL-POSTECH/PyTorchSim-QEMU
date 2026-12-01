@@ -99,6 +99,7 @@ void pytorchsim_initialize_state(CPUArchState *env, const char *elf_path,
     RISCVCPU *cpu = env_archcpu(env);
 
     memset(t, 0, sizeof(*t));
+    t->vlenb = cpu->cfg.vlenb;
     t->model_path = getenv("PYTORCHSIM_EXTLIB");
     t->base_path = getenv("PYTORCHSIM_BASE_PATH");
     if (!t->base_path || !*t->base_path) {
@@ -124,5 +125,10 @@ void pytorchsim_initialize_state(CPUArchState *env, const char *elf_path,
                          "vpu_spad_size_kb_per_lane", m->path);
             exit(1);
         }
+    }
+
+    t->lane_stride = 32ull * t->vlenb + PYTORCHSIM_LANE_PAD;
+    if (t->lanes > 1) {
+        t->lane_vreg = g_malloc0((t->lanes - 1) * t->lane_stride);
     }
 }
