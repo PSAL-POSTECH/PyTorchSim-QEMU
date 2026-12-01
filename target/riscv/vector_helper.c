@@ -3805,10 +3805,21 @@ static void do_##NAME(void *vd, void *vs1, void *vs2, int i,   \
     *((TD *)vd + HD(i)) = OP(s2, s1, &env->fp_status);         \
 }
 
+#define PYTORCHSIM_VFP_VV_ARGS void *vd, void *v0, void *vs1, void *vs2,       \
+                               CPURISCVState *env, uint32_t desc
+#define PYTORCHSIM_VFP_VF_ARGS void *vd, void *v0, uint64_t s1, void *vs2,     \
+                               CPURISCVState *env, uint32_t desc
+#define PYTORCHSIM_VFP_V_ARGS  void *vd, void *v0, void *vs2,                  \
+                               CPURISCVState *env, uint32_t desc
+#define PYTORCHSIM_VFP_SOFT(NAME, ARGS)                                       \
+    void glue(pytorchsim_vfp_soft_, NAME)(ARGS);                              \
+    void HELPER(NAME)(ARGS)                                                   \
+        __attribute__((weak,                                                  \
+                       alias(stringify(glue(pytorchsim_vfp_soft_, NAME)))));  \
+    void glue(pytorchsim_vfp_soft_, NAME)(ARGS)
+
 #define GEN_VEXT_VV_ENV(NAME, ESZ)                        \
-void HELPER(NAME)(void *vd, void *v0, void *vs1,          \
-                  void *vs2, CPURISCVState *env,          \
-                  uint32_t desc)                          \
+PYTORCHSIM_VFP_SOFT(NAME, PYTORCHSIM_VFP_VV_ARGS)         \
 {                                                         \
     uint32_t vm = vext_vm(desc);                          \
     uint32_t vl = env->vl;                                \
@@ -3854,9 +3865,7 @@ static void do_##NAME(void *vd, uint64_t s1, void *vs2, int i, \
 }
 
 #define GEN_VEXT_VF(NAME, ESZ)                            \
-void HELPER(NAME)(void *vd, void *v0, uint64_t s1,        \
-                  void *vs2, CPURISCVState *env,          \
-                  uint32_t desc)                          \
+PYTORCHSIM_VFP_SOFT(NAME, PYTORCHSIM_VFP_VF_ARGS)         \
 {                                                         \
     uint32_t vm = vext_vm(desc);                          \
     uint32_t vl = env->vl;                                \
@@ -4446,8 +4455,7 @@ static void do_##NAME(void *vd, void *vs2, int i,      \
 }
 
 #define GEN_VEXT_V_ENV(NAME, ESZ)                      \
-void HELPER(NAME)(void *vd, void *v0, void *vs2,       \
-                  CPURISCVState *env, uint32_t desc)   \
+PYTORCHSIM_VFP_SOFT(NAME, PYTORCHSIM_VFP_V_ARGS)       \
 {                                                      \
     uint32_t vm = vext_vm(desc);                       \
     uint32_t vl = env->vl;                             \
@@ -4973,8 +4981,7 @@ GEN_VEXT_VF(vfsgnjx_vf_d, 8)
 
 /* Vector Floating-Point Compare Instructions */
 #define GEN_VEXT_CMP_VV_ENV(NAME, ETYPE, H, DO_OP)            \
-void HELPER(NAME)(void *vd, void *v0, void *vs1, void *vs2,   \
-                  CPURISCVState *env, uint32_t desc)          \
+PYTORCHSIM_VFP_SOFT(NAME, PYTORCHSIM_VFP_VV_ARGS)             \
 {                                                             \
     uint32_t vm = vext_vm(desc);                              \
     uint32_t vl = env->vl;                                    \
@@ -5018,8 +5025,7 @@ GEN_VEXT_CMP_VV_ENV(vmfeq_vv_w, uint32_t, H4, float32_eq_quiet)
 GEN_VEXT_CMP_VV_ENV(vmfeq_vv_d, uint64_t, H8, float64_eq_quiet)
 
 #define GEN_VEXT_CMP_VF(NAME, ETYPE, H, DO_OP)                      \
-void HELPER(NAME)(void *vd, void *v0, uint64_t s1, void *vs2,       \
-                  CPURISCVState *env, uint32_t desc)                \
+PYTORCHSIM_VFP_SOFT(NAME, PYTORCHSIM_VFP_VF_ARGS)                   \
 {                                                                   \
     uint32_t vm = vext_vm(desc);                                    \
     uint32_t vl = env->vl;                                          \
@@ -5215,8 +5221,7 @@ GEN_VEXT_V(vfclass_v_d, 8)
 /* Vector Floating-Point Merge Instruction */
 
 #define GEN_VFMERGE_VF(NAME, ETYPE, H)                        \
-void HELPER(NAME)(void *vd, void *v0, uint64_t s1, void *vs2, \
-                  CPURISCVState *env, uint32_t desc)          \
+PYTORCHSIM_VFP_SOFT(NAME, PYTORCHSIM_VFP_VF_ARGS)             \
 {                                                             \
     uint32_t vm = vext_vm(desc);                              \
     uint32_t vl = env->vl;                                    \
@@ -5534,10 +5539,43 @@ GEN_VEXT_RED(vwredsumu_vs_h, uint32_t, uint16_t, H4, H2, DO_ADD)
 GEN_VEXT_RED(vwredsumu_vs_w, uint64_t, uint32_t, H8, H4, DO_ADD)
 
 /* Vector Single-Width Floating-Point Reduction Instructions */
-#define GEN_VEXT_FRED(NAME, TD, TS2, HD, HS2, OP)          \
-void HELPER(NAME)(void *vd, void *v0, void *vs1,           \
-                  void *vs2, CPURISCVState *env,           \
-                  uint32_t desc)                           \
+#define fred_keep(a, s) (a)
+
+static uint16_t fred_canon_h(uint16_t a, float_status *s)
+{
+    if (!float16_is_any_nan(a)) {
+        return a;
+    }
+    if (float16_is_signaling_nan(a, s)) {
+        float_raise(float_flag_invalid, s);
+    }
+    return float16_default_nan(s);
+}
+
+static uint32_t fred_canon_w(uint32_t a, float_status *s)
+{
+    if (!float32_is_any_nan(a)) {
+        return a;
+    }
+    if (float32_is_signaling_nan(a, s)) {
+        float_raise(float_flag_invalid, s);
+    }
+    return float32_default_nan(s);
+}
+
+static uint64_t fred_canon_d(uint64_t a, float_status *s)
+{
+    if (!float64_is_any_nan(a)) {
+        return a;
+    }
+    if (float64_is_signaling_nan(a, s)) {
+        float_raise(float_flag_invalid, s);
+    }
+    return float64_default_nan(s);
+}
+
+#define GEN_VEXT_FRED(NAME, TD, TS2, HD, HS2, OP, CANON)   \
+PYTORCHSIM_VFP_SOFT(NAME, PYTORCHSIM_VFP_VV_ARGS)          \
 {                                                          \
     uint32_t vm = vext_vm(desc);                           \
     uint32_t vl = env->vl;                                 \
@@ -5545,20 +5583,26 @@ void HELPER(NAME)(void *vd, void *v0, void *vs1,           \
     uint32_t vlenb = simd_maxsz(desc);                     \
     uint32_t vta = vext_vta(desc);                         \
     uint32_t i;                                            \
+    bool active;                                           \
     TD s1;                                                 \
                                                            \
     VSTART_CHECK_EARLY_EXIT(env, vl);                      \
                                                            \
     VEXT_FOR_LANES(l, env, desc, vd, v0, vs1, vs2) {       \
         s1 = *((TD *)vs1 + HD(0));                         \
+        active = false;                                    \
         for (i = env->vstart; i < vl; i++) {               \
             TS2 s2 = *((TS2 *)vs2 + HS2(i));               \
             if (!vm && !vext_elem_mask(v0, i)) {           \
                 continue;                                  \
             }                                              \
+            active = true;                                 \
             s1 = OP(s1, (TD)s2, &env->fp_status);          \
         }                                                  \
         if (vl > 0) {                                      \
+            if (!active) {                                 \
+                s1 = CANON(s1, &env->fp_status);           \
+            }                                              \
             *((TD *)vd + HD(0)) = s1;                      \
         }                                                  \
         env->vstart = 0;                                   \
@@ -5569,30 +5613,42 @@ void HELPER(NAME)(void *vd, void *v0, void *vs1,           \
 }
 
 /* Unordered sum */
-GEN_VEXT_FRED(vfredusum_vs_h, uint16_t, uint16_t, H2, H2, float16_add)
-GEN_VEXT_FRED(vfredusum_vs_w, uint32_t, uint32_t, H4, H4, float32_add)
-GEN_VEXT_FRED(vfredusum_vs_d, uint64_t, uint64_t, H8, H8, float64_add)
+GEN_VEXT_FRED(vfredusum_vs_h, uint16_t, uint16_t, H2, H2, float16_add,
+              fred_canon_h)
+GEN_VEXT_FRED(vfredusum_vs_w, uint32_t, uint32_t, H4, H4, float32_add,
+              fred_canon_w)
+GEN_VEXT_FRED(vfredusum_vs_d, uint64_t, uint64_t, H8, H8, float64_add,
+              fred_canon_d)
 
 /* Ordered sum */
-GEN_VEXT_FRED(vfredosum_vs_h, uint16_t, uint16_t, H2, H2, float16_add)
-GEN_VEXT_FRED(vfredosum_vs_w, uint32_t, uint32_t, H4, H4, float32_add)
-GEN_VEXT_FRED(vfredosum_vs_d, uint64_t, uint64_t, H8, H8, float64_add)
+GEN_VEXT_FRED(vfredosum_vs_h, uint16_t, uint16_t, H2, H2, float16_add,
+              fred_keep)
+GEN_VEXT_FRED(vfredosum_vs_w, uint32_t, uint32_t, H4, H4, float32_add,
+              fred_keep)
+GEN_VEXT_FRED(vfredosum_vs_d, uint64_t, uint64_t, H8, H8, float64_add,
+              fred_keep)
 
 /* Maximum value */
 GEN_VEXT_FRED(vfredmax_vs_h, uint16_t, uint16_t, H2, H2,
-              float16_maximum_number)
+              float16_maximum_number,
+              fred_keep)
 GEN_VEXT_FRED(vfredmax_vs_w, uint32_t, uint32_t, H4, H4,
-              float32_maximum_number)
+              float32_maximum_number,
+              fred_keep)
 GEN_VEXT_FRED(vfredmax_vs_d, uint64_t, uint64_t, H8, H8,
-              float64_maximum_number)
+              float64_maximum_number,
+              fred_keep)
 
 /* Minimum value */
 GEN_VEXT_FRED(vfredmin_vs_h, uint16_t, uint16_t, H2, H2,
-              float16_minimum_number)
+              float16_minimum_number,
+              fred_keep)
 GEN_VEXT_FRED(vfredmin_vs_w, uint32_t, uint32_t, H4, H4,
-              float32_minimum_number)
+              float32_minimum_number,
+              fred_keep)
 GEN_VEXT_FRED(vfredmin_vs_d, uint64_t, uint64_t, H8, H8,
-              float64_minimum_number)
+              float64_minimum_number,
+              fred_keep)
 
 /* Vector Widening Floating-Point Add Instructions */
 static uint32_t fwadd16(uint32_t a, uint16_t b, float_status *s)
@@ -5607,10 +5663,14 @@ static uint64_t fwadd32(uint64_t a, uint32_t b, float_status *s)
 
 /* Vector Widening Floating-Point Reduction Instructions */
 /* Ordered/unordered reduce 2*SEW = 2*SEW + sum(promote(SEW)) */
-GEN_VEXT_FRED(vfwredusum_vs_h, uint32_t, uint16_t, H4, H2, fwadd16)
-GEN_VEXT_FRED(vfwredusum_vs_w, uint64_t, uint32_t, H8, H4, fwadd32)
-GEN_VEXT_FRED(vfwredosum_vs_h, uint32_t, uint16_t, H4, H2, fwadd16)
-GEN_VEXT_FRED(vfwredosum_vs_w, uint64_t, uint32_t, H8, H4, fwadd32)
+GEN_VEXT_FRED(vfwredusum_vs_h, uint32_t, uint16_t, H4, H2, fwadd16,
+              fred_canon_w)
+GEN_VEXT_FRED(vfwredusum_vs_w, uint64_t, uint32_t, H8, H4, fwadd32,
+              fred_canon_d)
+GEN_VEXT_FRED(vfwredosum_vs_h, uint32_t, uint16_t, H4, H2, fwadd16,
+              fred_keep)
+GEN_VEXT_FRED(vfwredosum_vs_w, uint64_t, uint32_t, H8, H4, fwadd32,
+              fred_keep)
 
 /*
  * Vector Mask Operations
@@ -6084,8 +6144,7 @@ GEN_VEXT_VSLIDE1DOWN_VX(vslide1down_vx_d, 64)
 
 /* Vector Floating-Point Slide Instructions */
 #define GEN_VEXT_VFSLIDE1UP_VF(NAME, BITWIDTH)                \
-void HELPER(NAME)(void *vd, void *v0, uint64_t s1, void *vs2, \
-                  CPURISCVState *env, uint32_t desc)          \
+PYTORCHSIM_VFP_SOFT(NAME, PYTORCHSIM_VFP_VF_ARGS)             \
 {                                                             \
     vslide1up_##BITWIDTH(vd, v0, s1, vs2, env, desc);         \
 }
@@ -6096,8 +6155,7 @@ GEN_VEXT_VFSLIDE1UP_VF(vfslide1up_vf_w, 32)
 GEN_VEXT_VFSLIDE1UP_VF(vfslide1up_vf_d, 64)
 
 #define GEN_VEXT_VFSLIDE1DOWN_VF(NAME, BITWIDTH)              \
-void HELPER(NAME)(void *vd, void *v0, uint64_t s1, void *vs2, \
-                  CPURISCVState *env, uint32_t desc)          \
+PYTORCHSIM_VFP_SOFT(NAME, PYTORCHSIM_VFP_VF_ARGS)             \
 {                                                             \
     vslide1down_##BITWIDTH(vd, v0, s1, vs2, env, desc);       \
 }

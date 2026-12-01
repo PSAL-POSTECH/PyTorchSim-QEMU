@@ -22,12 +22,14 @@ typedef struct PyTorchSimState {
     void *instance;
     const char *model_path;
     const char *base_path;
+    bool fp_hard;
 } PyTorchSimState;
 
 #define PYTORCHSIM_LANE_PAD 64
 
 #define PYTORCHSIM_NO_LANE_OFFSET_BELOW 0x01000000ull
 #define PYTORCHSIM_EXIT_INVALID_SPAD 200
+#define PYTORCHSIM_EXIT_FFLAGS 202
 
 /*
  * Whether pc is in the compute-kernel range

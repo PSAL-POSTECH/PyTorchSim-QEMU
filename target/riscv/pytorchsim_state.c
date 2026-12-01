@@ -89,6 +89,25 @@ static void resolve_compute_kernel_symbols(const char *path, uint64_t bias,
     }
 }
 
+/* PYTORCHSIM_FP_HARD: unset or 1 (on), 0 (off); 0 is said once on stderr. */
+static bool parse_fp_hard_mode(void)
+{
+    static bool said;
+    const char *s = getenv("PYTORCHSIM_FP_HARD");
+    bool off = s && !strcmp(s, "0");
+
+    if (s && strcmp(s, "1") && !off) {
+        error_report("PYTORCHSIM_FP_HARD must be 0 or 1, not '%s'", s);
+        exit(1);
+    }
+
+    if (off && !said) {
+        said = true;
+        fprintf(stderr, "pytorchsim: PYTORCHSIM_FP_HARD=0: compute-kernel FP "
+                "runs on softfloat, with fflags\n");
+    }
+    return !off;
+}
 
 /* Fill env->pytorchsim from the machine file and the ELF's compute-kernel
  * symbols. */
@@ -108,6 +127,7 @@ void pytorchsim_initialize_state(CPUArchState *env, const char *elf_path,
     }
     resolve_compute_kernel_symbols(elf_path, bias, &t->compute_kernel_addr_lo,
                                    &t->compute_kernel_addr_hi);
+    t->fp_hard = parse_fp_hard_mode();
 
     t->lanes = 1;
     if (m) {

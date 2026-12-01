@@ -42,6 +42,17 @@ riscv_system_ss.add(files(
   'riscv-qmp-cmds.c',
 ))
 
+riscv_hostfp_ss = ss.source_set()
+riscv_hostfp_ss.add(files(
+  'pytorchsim_sfp.c',
+  'pytorchsim_vfp.c',
+))
+target_arch_flags += {'riscv': {
+  'ss': riscv_hostfp_ss,
+  'args': cc.get_supported_arguments('-ftree-vectorize', '-fno-math-errno',
+                                     '-ffp-contract=off'),
+}}
+
 subdir('tcg')
 subdir('kvm')
 

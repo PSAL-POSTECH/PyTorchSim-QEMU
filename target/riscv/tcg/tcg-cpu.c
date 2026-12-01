@@ -191,6 +191,7 @@ static TCGTBCPUState riscv_get_tb_cpu_state(CPUState *cs)
 
     return (TCGTBCPUState){
         .pc = env->xl == MXL_RV32 ? env->pc & UINT32_MAX : env->pc,
+        .cs_base = env->frm,
         .flags = flags
     };
 }

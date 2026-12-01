@@ -976,11 +976,27 @@ static bool do_csr_post(DisasContext *ctx)
     return true;
 }
 
+/* fflags and fcsr in the compute-kernel range on the host-SIMD FP path stop
+ * the run. */
+static bool gen_stop_on_fflags(DisasContext *ctx, int rc)
+{
+    if (!ctx->fp_hard || (rc != CSR_FFLAGS && rc != CSR_FCSR)) {
+        return false;
+    }
+    gen_helper_pytorchsim_stop_on_fflags(tcg_env,
+                                         tcg_constant_tl(ctx->base.pc_next));
+    ctx->base.is_jmp = DISAS_NORETURN;
+    return true;
+}
+
 static bool do_csrr(DisasContext *ctx, int rd, int rc)
 {
     TCGv dest = dest_gpr(ctx, rd);
     TCGv_i32 csr = tcg_constant_i32(rc);
 
+    if (gen_stop_on_fflags(ctx, rc)) {
+        return true;
+    }
     translator_io_start(&ctx->base);
     gen_helper_csrr(dest, tcg_env, csr);
     gen_set_gpr(ctx, rd, dest);
@@ -991,6 +1007,9 @@ static bool do_csrw(DisasContext *ctx, int rc, TCGv src)
 {
     TCGv_i32 csr = tcg_constant_i32(rc);
 
+    if (gen_stop_on_fflags(ctx, rc)) {
+        return true;
+    }
     translator_io_start(&ctx->base);
     gen_helper_csrw(tcg_env, csr, src);
     return do_csr_post(ctx);
@@ -1001,6 +1020,9 @@ static bool do_csrrw(DisasContext *ctx, int rd, int rc, TCGv src, TCGv mask)
     TCGv dest = dest_gpr(ctx, rd);
     TCGv_i32 csr = tcg_constant_i32(rc);
 
+    if (gen_stop_on_fflags(ctx, rc)) {
+        return true;
+    }
     translator_io_start(&ctx->base);
     gen_helper_csrrw(dest, tcg_env, csr, src, mask);
     gen_set_gpr(ctx, rd, dest);

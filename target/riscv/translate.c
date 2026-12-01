@@ -29,6 +29,7 @@
 #include "semihosting/semihost.h"
 
 #include "internals.h"
+#include "pytorchsim_hardfloat.h"
 #include "pytorchsim_coprocessor.h"
 
 #define HELPER_H "helper.h"
@@ -103,6 +104,8 @@ typedef struct DisasContext {
     bool vl_eq_vlmax;
     bool is_compute_kernel;
     bool multi_lane;
+    bool fp_hard;
+    bool is_frm_rne;
     CPUState *cs;
     TCGv zero;
     /* actual address width */
@@ -749,6 +752,14 @@ static void gen_set_rm(DisasContext *ctx, int rm)
     gen_helper_set_rounding_mode(tcg_env, tcg_constant_i32(rm));
 }
 
+/* Whether a scalar F/D insn with rounding mode rm runs on the host FPU. */
+static bool fp_can_use_hard(DisasContext *ctx, int rm, bool rtz_ok)
+{
+    return FP_HARD && ctx->fp_hard && !ctx->cfg_ptr->ext_zfinx &&
+           (rm == RISCV_FRM_RNE || (rm == RISCV_FRM_DYN && ctx->is_frm_rne) ||
+            (rtz_ok && rm == RISCV_FRM_RTZ));
+}
+
 static void gen_set_rm_chkfrm(DisasContext *ctx, int rm)
 {
     if (ctx->frm == rm && ctx->frm_valid) {
@@ -1337,6 +1348,8 @@ static void riscv_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     ctx->is_compute_kernel =
         pytorchsim_is_compute_kernel_pc(&env->pytorchsim, ctx->base.pc_first);
     ctx->multi_lane = env->pytorchsim.lanes > 1;
+    ctx->fp_hard = ctx->is_compute_kernel && env->pytorchsim.fp_hard;
+    ctx->is_frm_rne = ctx->base.tb->cs_base == RISCV_FRM_RNE;
     if (ctx->is_compute_kernel) {
         ctx->vl_eq_vlmax = false;
     }
