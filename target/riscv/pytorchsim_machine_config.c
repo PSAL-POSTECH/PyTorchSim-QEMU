@@ -254,6 +254,11 @@ const char *pytorchsim_derive_cpu_properties(void)
         }
     }
     for (char **p = parts + 1; *p; p++) {
+        if (!strcmp(*p, "zvfofp8min")) {
+            report_config_error(m, "isa: zvfofp8min (the subset of zvfp8 "
+                                "that Spike names separately) is not "
+                                "implemented by this QEMU: name zvfp8");
+        }
         if (!**p || !is_supported_extension(*p)) {
             report_config_error(m, "isa: the extension '%s' is not known to "
                                 "this QEMU", *p);

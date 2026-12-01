@@ -699,6 +699,11 @@ void riscv_cpu_validate_set_extensions(RISCVCPU *cpu, Error **errp)
         return;
     }
 
+    if (cpu->cfg.ext_zvfp8 && !cpu->cfg.ext_zve32f) {
+        error_setg(errp, "Zvfp8 extension depends on Zve32f extension");
+        return;
+    }
+
     if (cpu->cfg.ext_zvfbfwma && !cpu->cfg.ext_zvfbfmin) {
         error_setg(errp, "Zvfbfwma extension depends on Zvfbfmin extension");
         return;
