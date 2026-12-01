@@ -135,9 +135,9 @@ bool riscv_env_smode_dbltrp_enabled(CPURISCVState *env, bool virt)
 #endif
 }
 
+#ifndef CONFIG_USER_ONLY
 RISCVPmPmm riscv_pm_get_pmm(CPURISCVState *env)
 {
-#ifndef CONFIG_USER_ONLY
     int priv_mode = cpu_address_mode(env);
 
     if (get_field(env->mstatus, MSTATUS_MPRV) &&
@@ -176,10 +176,8 @@ RISCVPmPmm riscv_pm_get_pmm(CPURISCVState *env)
         g_assert_not_reached();
     }
     return PMM_FIELD_DISABLED;
-#else
-    return PMM_FIELD_DISABLED;
-#endif
 }
+#endif
 
 RISCVPmPmm riscv_pm_get_virt_pmm(CPURISCVState *env)
 {
@@ -200,9 +198,9 @@ RISCVPmPmm riscv_pm_get_virt_pmm(CPURISCVState *env)
 #endif
 }
 
+#ifndef CONFIG_USER_ONLY
 bool riscv_cpu_virt_mem_enabled(CPURISCVState *env)
 {
-#ifndef CONFIG_USER_ONLY
     int satp_mode = 0;
     int priv_mode = cpu_address_mode(env);
 
@@ -213,10 +211,8 @@ bool riscv_cpu_virt_mem_enabled(CPURISCVState *env)
     }
 
     return ((satp_mode != VM_1_10_MBARE) && (priv_mode != PRV_M));
-#else
-    return false;
-#endif
 }
+#endif
 
 uint32_t riscv_pm_get_pmlen(RISCVPmPmm pmm)
 {

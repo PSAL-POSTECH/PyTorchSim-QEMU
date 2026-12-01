@@ -189,73 +189,133 @@ static bool require_noover(const int8_t dst, const int8_t dst_lmul,
     return !is_overlapped(dst, dst_size, src, src_size);
 }
 
-static bool do_vsetvl(DisasContext *s, int rd, int rs1, TCGv s2)
+/* The vector fields of the translation for a valid vtype, vl unknown. */
+static void translate_for_vtype(DisasContext *s, target_ulong vtype)
 {
-    TCGv s1, dst;
+    s->vill = false;
+    s->vtype = vtype;
+    s->sew = FIELD_EX64(vtype, VTYPE, VSEW);
+    s->lmul = sextract32(FIELD_EX64(vtype, VTYPE, VLMUL), 0, 3);
+    s->vta = FIELD_EX64(vtype, VTYPE, VTA) && s->cfg_vta_all_1s;
+    s->vma = FIELD_EX64(vtype, VTYPE, VMA) && s->cfg_ptr->rvv_ma_all_1s;
+    s->vl_eq_vlmax = false;
+}
+
+/* helper_vsetvl inline for a vtype known valid here. */
+static void gen_vsetvl_inline(DisasContext *s, int rd, TCGv dst, TCGv s1,
+                              target_ulong vtype, bool avl_const)
+{
+    int8_t lmul = sextract32(FIELD_EX64(vtype, VTYPE, VLMUL), 0, 3);
+    uint32_t vlmax = vext_get_vlmax(s->cfg_ptr->vlenb,
+                                    FIELD_EX64(vtype, VTYPE, VSEW), lmul);
+    TCGv t = tcg_constant_tl(vlmax);
+
+    if (s->cfg_ptr->rvv_vl_half_avl) {
+        TCGv half = tcg_temp_new();
+
+        tcg_gen_addi_tl(half, s1, 1);
+        tcg_gen_shri_tl(half, half, 1);
+        t = tcg_temp_new();
+        tcg_gen_movcond_tl(TCG_COND_LTU, t, s1,
+                           tcg_constant_tl(2 * (target_ulong)vlmax), half,
+                           tcg_constant_tl(vlmax));
+    }
+    tcg_gen_movcond_tl(TCG_COND_LEU, dst, s1, tcg_constant_tl(vlmax), s1, t);
+    tcg_gen_mov_tl(cpu_vl, dst);
+    tcg_gen_movi_tl(cpu_vtype, vtype);
+    tcg_gen_movi_tl(cpu_vstart, 0);
+    if (s->vill) {
+        tcg_gen_st8_tl(s->zero, tcg_env, offsetof(CPURISCVState, vill));
+    }
+    gen_set_gpr(s, rd, dst);
+    finalize_rvv_inst(s);
+    translate_for_vtype(s, vtype);
+    s->vl_runtime = !avl_const;
+}
+
+/* vsetvl, vsetvli, vsetivli: inline when the vtype is valid or this TB's. */
+static bool do_vsetvl_common(DisasContext *s, int rd, TCGv s1, TCGv s2,
+                             bool imm, target_ulong zimm, bool x0,
+                             bool avl_const)
+{
+    TCGv dst = dest_gpr(s, rd);
+#ifdef CONFIG_USER_ONLY
+    bool may_inline = !(x0 && s->cfg_ptr->rvv_vsetvl_x0_vill);
+#else
+    bool may_inline = false;
+#endif
+
+    if (imm && may_inline && !vext_vtype_ill(s->cfg_ptr, zimm, get_xlen(s))) {
+        gen_vsetvl_inline(s, rd, dst, s1, zimm, avl_const);
+        return true;
+    }
+    if (!imm && may_inline && !s->vill) {
+        TCGLabel *same = gen_new_label();
+        target_ulong orig_pc_save = s->pc_save;
+        RISCVExtStatus orig_vs = s->mstatus_vs;
+
+        tcg_gen_brcondi_tl(TCG_COND_EQ, s2, s->vtype, same);
+        gen_helper_vsetvl(dst, tcg_env, s1, s2, tcg_constant_tl(x0));
+        gen_set_gpr(s, rd, dst);
+        mark_vs_dirty(s);
+        gen_update_pc(s, s->cur_insn_len);
+        lookup_and_goto_ptr(s);
+        s->pc_save = orig_pc_save;
+        s->mstatus_vs = orig_vs;
+        gen_set_label(same);
+        gen_vsetvl_inline(s, rd, dst, s1, s->vtype, avl_const);
+        return true;
+    }
+    gen_helper_vsetvl(dst, tcg_env, s1, s2, tcg_constant_tl(x0));
+    gen_set_gpr(s, rd, dst);
+    finalize_rvv_inst(s);
+    gen_update_pc(s, s->cur_insn_len);
+    lookup_and_goto_ptr(s);
+    s->base.is_jmp = DISAS_NORETURN;
+    return true;
+}
+
+static bool do_vsetvl(DisasContext *s, int rd, int rs1, TCGv s2, bool imm,
+                      target_ulong zimm)
+{
+    TCGv s1;
 
     if (!require_rvv(s) || !s->cfg_ptr->ext_zve32x) {
         return false;
     }
-
-    dst = dest_gpr(s, rd);
 
     if (rd == 0 && rs1 == 0) {
         s1 = tcg_temp_new();
         tcg_gen_mov_tl(s1, cpu_vl);
     } else if (rs1 == 0) {
-        /* As the mask is at least one bit, RV_VLEN_MAX is >= VLMAX */
         s1 = tcg_constant_tl(RV_VLEN_MAX);
     } else {
         s1 = get_gpr(s, rs1, EXT_ZERO);
     }
-
-    gen_helper_vsetvl(dst, tcg_env, s1, s2, tcg_constant_tl((int) (rd == 0 && rs1 == 0)));
-    gen_set_gpr(s, rd, dst);
-    finalize_rvv_inst(s);
-
-    gen_update_pc(s, s->cur_insn_len);
-    lookup_and_goto_ptr(s);
-    s->base.is_jmp = DISAS_NORETURN;
-    return true;
-}
-
-static bool do_vsetivli(DisasContext *s, int rd, TCGv s1, TCGv s2)
-{
-    TCGv dst;
-
-    if (!require_rvv(s) || !s->cfg_ptr->ext_zve32x) {
-        return false;
-    }
-
-    dst = dest_gpr(s, rd);
-
-    gen_helper_vsetvl(dst, tcg_env, s1, s2, tcg_constant_tl(0));
-    gen_set_gpr(s, rd, dst);
-    finalize_rvv_inst(s);
-    gen_update_pc(s, s->cur_insn_len);
-    lookup_and_goto_ptr(s);
-    s->base.is_jmp = DISAS_NORETURN;
-
-    return true;
+    return do_vsetvl_common(s, rd, s1, s2, imm, zimm, rd == 0 && rs1 == 0,
+                            rd != 0 && rs1 == 0);
 }
 
 static bool trans_vsetvl(DisasContext *s, arg_vsetvl *a)
 {
     TCGv s2 = get_gpr(s, a->rs2, EXT_ZERO);
-    return do_vsetvl(s, a->rd, a->rs1, s2);
+    return do_vsetvl(s, a->rd, a->rs1, s2, false, 0);
 }
 
 static bool trans_vsetvli(DisasContext *s, arg_vsetvli *a)
 {
     TCGv s2 = tcg_constant_tl(a->zimm);
-    return do_vsetvl(s, a->rd, a->rs1, s2);
+    return do_vsetvl(s, a->rd, a->rs1, s2, true, a->zimm);
 }
 
 static bool trans_vsetivli(DisasContext *s, arg_vsetivli *a)
 {
-    TCGv s1 = tcg_constant_tl(a->rs1);
-    TCGv s2 = tcg_constant_tl(a->zimm);
-    return do_vsetivli(s, a->rd, s1, s2);
+    if (!require_rvv(s) || !s->cfg_ptr->ext_zve32x) {
+        return false;
+    }
+    return do_vsetvl_common(s, a->rd, tcg_constant_tl(a->rs1),
+                            tcg_constant_tl(a->zimm), true, a->zimm, false,
+                            true);
 }
 
 /* vector register offset from env */

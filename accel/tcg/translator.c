@@ -20,6 +20,7 @@
 #include "internal-common.h"
 #include "disas/disas.h"
 #include "tb-internal.h"
+#include "tb-jmp-cache.h"
 
 static void set_can_do_io(DisasContextBase *db, bool val)
 {
@@ -115,8 +116,66 @@ bool translator_use_goto_tb(DisasContextBase *db, vaddr dest)
         return false;
     }
 
+#ifdef CONFIG_USER_ONLY
+    if (db->goto_tb_any_page) {
+        return true;
+    }
+#endif
     /* Check for the dest on the same page as the start of the TB.  */
     return translator_is_same_page(db, dest);
+}
+
+void translator_lookup_and_goto_ptr(DisasContextBase *db, CPUState *cpu,
+                                    TCGv_i64 pc)
+{
+#if defined(CONFIG_USER_ONLY) && HOST_LONG_BITS == 64
+    const TranslationBlock *tb = db->tb;
+    uint32_t cflags = tb_cflags(tb);
+    TCGLabel *miss;
+    TCGv_i64 h, t;
+    TCGv_ptr jc, p;
+
+    if ((cflags & ~CF_PARALLEL) || db->plugin_enabled ||
+        qemu_loglevel_mask(CPU_LOG_TB_CPU | CPU_LOG_EXEC)) {
+        tcg_gen_lookup_and_goto_ptr();
+        return;
+    }
+
+    miss = gen_new_label();
+    h = tcg_temp_new_i64();
+    t = tcg_temp_new_i64();
+    jc = tcg_temp_new_ptr();
+    p = tcg_temp_new_ptr();
+
+    QEMU_BUILD_BUG_ON(sizeof(((CPUJumpCache *)0)->array[0]) != 16);
+    tcg_gen_shri_i64(h, pc, TB_JMP_CACHE_BITS);
+    tcg_gen_xor_i64(h, h, pc);
+    tcg_gen_andi_i64(h, h, TB_JMP_CACHE_SIZE - 1);
+    tcg_gen_shli_i64(h, h, 4);
+    tcg_gen_ld_ptr(jc, tcg_env, (char *)&cpu->tb_jmp_cache -
+                                (char *)cpu_env(cpu));
+    tcg_gen_trunc_i64_ptr(p, h);
+    tcg_gen_add_ptr(jc, jc, p);
+
+    tcg_gen_ld_i64(t, jc, offsetof(CPUJumpCache, array[0].pc));
+    tcg_gen_brcond_i64(TCG_COND_NE, t, pc, miss);
+    tcg_gen_ld_ptr(p, jc, offsetof(CPUJumpCache, array[0].tb));
+    tcg_gen_brcondi_ptr(TCG_COND_EQ, p, 0, miss);
+    QEMU_BUILD_BUG_ON(offsetof(TranslationBlock, cflags) !=
+                      offsetof(TranslationBlock, flags) + 4);
+    tcg_gen_ld_i64(t, p, offsetof(TranslationBlock, flags));
+    tcg_gen_brcondi_i64(TCG_COND_NE, t,
+                        HOST_BIG_ENDIAN ?
+                        ((uint64_t)tb->flags << 32) | cflags :
+                        ((uint64_t)cflags << 32) | tb->flags, miss);
+    tcg_gen_ld_i64(t, p, offsetof(TranslationBlock, cs_base));
+    tcg_gen_brcondi_i64(TCG_COND_NE, t, tb->cs_base, miss);
+    tcg_gen_ld_ptr(p, p, offsetof(TranslationBlock, tc.ptr));
+    tcg_gen_goto_ptr(p);
+
+    gen_set_label(miss);
+#endif
+    tcg_gen_lookup_and_goto_ptr();
 }
 
 void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
@@ -142,6 +201,7 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
     db->record_start = 0;
     db->record_len = 0;
     db->code_mmuidx = cpu_mmu_index(cpu, true);
+    db->goto_tb_any_page = false;
 
     ops->init_disas_context(db, cpu);
     tcg_debug_assert(db->is_jmp == DISAS_NEXT);  /* no early exit */

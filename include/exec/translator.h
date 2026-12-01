@@ -21,6 +21,8 @@
 #include "exec/memop.h"
 #include "exec/vaddr.h"
 
+typedef struct TCGv_i64_d *TCGv_i64;
+
 /**
  * DisasJumpType:
  * @DISAS_NEXT: Next instruction in program order.
@@ -73,6 +75,7 @@ struct DisasContextBase {
     int max_insns;
     bool plugin_enabled;
     bool fake_insn;
+    bool goto_tb_any_page;
     uint8_t code_mmuidx;
     struct TCGOp *insn_start;
     void *host_addr[2];
@@ -158,6 +161,10 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
  * and the destination PC.
  */
 bool translator_use_goto_tb(DisasContextBase *db, vaddr dest);
+
+/* lookup_and_goto_ptr for a jump that keeps the TB flags' CPU state. */
+void translator_lookup_and_goto_ptr(DisasContextBase *db, CPUState *cpu,
+                                    TCGv_i64 pc);
 
 /**
  * translator_io_start

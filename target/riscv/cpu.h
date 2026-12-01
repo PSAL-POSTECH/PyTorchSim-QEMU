@@ -848,10 +848,43 @@ static inline uint32_t vext_get_vlmax(uint32_t vlenb, uint32_t vsew,
     return vlen >> (vsew + 3 - lmul);
 }
 
+/* Whether vsetvl with vtype s2 sets vill (helper_vsetvl and the translator). */
+static inline bool vext_vtype_ill(const RISCVCPUConfig *cfg, uint64_t s2,
+                                  int xlen)
+{
+    uint64_t vlmul = FIELD_EX64(s2, VTYPE, VLMUL);
+    uint16_t sew = 8 << FIELD_EX64(s2, VTYPE, VSEW);
+    uint8_t ediv = FIELD_EX64(s2, VTYPE, VEDIV);
+    bool altfmt_bad = (ediv & 1) && !(cfg->ext_zvfp8 && sew == 8);
+    uint64_t reserved = s2 & MAKE_64BIT_MASK(R_VTYPE_RESERVED_SHIFT,
+                                             xlen - 1 - R_VTYPE_RESERVED_SHIFT);
+    uint16_t vlen = cfg->vlenb << 3;
+
+    if ((s2 >> (xlen - 1)) & 0x1) {
+        return true;
+    }
+    if ((vlmul & 4) && (vlmul == 4 || (vlen >> (8 - vlmul)) < sew)) {
+        return true;
+    }
+    return sew > cfg->elen || (ediv & 2) || altfmt_bad || reserved != 0;
+}
+
 bool riscv_cpu_is_32bit(RISCVCPU *cpu);
 
+#ifdef CONFIG_USER_ONLY
+/* No address translation and no pointer masking in user mode. */
+static inline bool riscv_cpu_virt_mem_enabled(CPURISCVState *env)
+{
+    return false;
+}
+static inline RISCVPmPmm riscv_pm_get_pmm(CPURISCVState *env)
+{
+    return PMM_FIELD_DISABLED;
+}
+#else
 bool riscv_cpu_virt_mem_enabled(CPURISCVState *env);
 RISCVPmPmm riscv_pm_get_pmm(CPURISCVState *env);
+#endif
 RISCVPmPmm riscv_pm_get_virt_pmm(CPURISCVState *env);
 uint32_t riscv_pm_get_pmlen(RISCVPmPmm pmm);
 

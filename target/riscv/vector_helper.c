@@ -79,34 +79,10 @@ target_ulong HELPER(vsetvl)(CPURISCVState *env, target_ulong s1,
 {
     int vlmax, vl;
     RISCVCPU *cpu = env_archcpu(env);
-    uint64_t vlmul = FIELD_EX64(s2, VTYPE, VLMUL);
     uint8_t vsew = FIELD_EX64(s2, VTYPE, VSEW);
-    uint16_t sew = 8 << vsew;
-    uint8_t ediv = FIELD_EX64(s2, VTYPE, VEDIV);
-    bool altfmt_bad = (ediv & 1) && !(cpu->cfg.ext_zvfp8 && sew == 8);
-    int xlen = riscv_cpu_xlen(env);
-    bool vill = (s2 >> (xlen - 1)) & 0x1;
-    target_ulong reserved = s2 &
-                            MAKE_64BIT_MASK(R_VTYPE_RESERVED_SHIFT,
-                                            xlen - 1 - R_VTYPE_RESERVED_SHIFT);
-    uint16_t vlen = cpu->cfg.vlenb << 3;
     int8_t lmul;
 
-    if (vlmul & 4) {
-        /*
-         * Fractional LMUL, check:
-         *
-         * VLEN * LMUL >= SEW
-         * VLEN >> (8 - lmul) >= sew
-         * (vlenb << 3) >> (8 - lmul) >= sew
-         */
-        if (vlmul == 4 || (vlen >> (8 - vlmul)) < sew) {
-            vill = true;
-        }
-    }
-
-    if ((sew > cpu->cfg.elen) || vill || (ediv & 2) || altfmt_bad ||
-        (reserved != 0)) {
+    if (vext_vtype_ill(&cpu->cfg, s2, riscv_cpu_xlen(env))) {
         /* only set vill bit. */
         env->vill = 1;
         env->vtype = 0;

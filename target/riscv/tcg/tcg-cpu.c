@@ -137,7 +137,7 @@ static TCGTBCPUState riscv_get_tb_cpu_state(CPUState *cs)
         flags = FIELD_DP32(flags, TB_FLAGS, VILL, 1);
     }
 
-    if (cpu_get_fcfien(env)) {
+    if (cpu->cfg.ext_zicfilp && cpu_get_fcfien(env)) {
         /*
          * For Forward CFI, only the expectation of a lpad at
          * the start of the block is tracked via env->elp. env->elp
@@ -147,7 +147,7 @@ static TCGTBCPUState riscv_get_tb_cpu_state(CPUState *cs)
         flags = FIELD_DP32(flags, TB_FLAGS, FCFI_ENABLED, 1);
     }
 
-    if (cpu_get_bcfien(env)) {
+    if (cpu->cfg.ext_zicfiss && cpu_get_bcfien(env)) {
         flags = FIELD_DP32(flags, TB_FLAGS, BCFI_ENABLED, 1);
     }
 
