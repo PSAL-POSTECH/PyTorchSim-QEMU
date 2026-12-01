@@ -239,6 +239,13 @@ void init_task_state(TaskState *ts)
 CPUArchState *cpu_copy(CPUArchState *env)
 {
     CPUState *cpu = env_cpu(env);
+#ifdef TARGET_RISCV
+    if (env->pytorchsim.lanes > 1) {
+        error_report("pytorchsim: a guest thread (clone with CLONE_VM) is "
+                     "not supported with more than one lane");
+        exit(EXIT_FAILURE);
+    }
+#endif
     CPUState *new_cpu = cpu_create(cpu_type);
     CPUArchState *new_env = cpu_env(new_cpu);
     CPUBreakpoint *bp;
@@ -368,6 +375,13 @@ static void handle_arg_uname(const char *arg)
 
 static void handle_arg_cpu(const char *arg)
 {
+    const char *machine = getenv("PYTORCHSIM_MACHINE_CONFIG");
+
+    if (machine && *machine) {
+        fprintf(stderr, "-cpu: the machine file (PYTORCHSIM_MACHINE_CONFIG) "
+                "gives the CPU\n");
+        exit(EXIT_FAILURE);
+    }
     cpu_model = strdup(arg);
     if (cpu_model == NULL || is_help_option(cpu_model)) {
         list_cpus();

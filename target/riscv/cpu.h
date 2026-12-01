@@ -32,6 +32,7 @@
 #include "qemu/int128.h"
 #include "cpu_bits.h"
 #include "cpu_cfg.h"
+#include "pytorchsim_state.h"
 #include "qapi/qapi-types-common.h"
 #include "cpu-qom.h"
 
@@ -221,6 +222,7 @@ struct CPUArchState {
 
     /* vector coprocessor state. */
     uint64_t vreg[32 * RV_VLEN_MAX / 64] QEMU_ALIGNED(16);
+    PyTorchSimState pytorchsim;
     target_ulong vxrm;
     target_ulong vxsat;
     target_ulong vl;

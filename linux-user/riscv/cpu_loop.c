@@ -100,6 +100,8 @@ void target_cpu_copy_regs(CPUArchState *env, target_pt_regs *regs)
     TaskState *ts = get_task_state(cpu);
     struct image_info *info = ts->info;
 
+    pytorchsim_initialize_state(env, exec_path, info->load_bias);
+
     env->pc = regs->sepc;
     env->gpr[xSP] = regs->sp;
     env->elf_flags = info->elf_flags;

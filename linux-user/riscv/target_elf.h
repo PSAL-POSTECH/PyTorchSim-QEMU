@@ -7,8 +7,12 @@
 
 #ifndef RISCV_TARGET_ELF_H
 #define RISCV_TARGET_ELF_H
+#include "target/riscv/pytorchsim_machine_config.h"
+
 static inline const char *cpu_get_model(uint32_t eflags)
 {
-    return "max";
+    const char *model = pytorchsim_derive_cpu_properties();
+
+    return model ? model : "max";
 }
 #endif
