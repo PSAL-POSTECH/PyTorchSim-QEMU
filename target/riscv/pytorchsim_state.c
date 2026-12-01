@@ -6,6 +6,7 @@
 #include "elf.h"
 #include "pytorchsim_state.h"
 #include "pytorchsim_machine_config.h"
+#include "pytorchsim_coprocessor.h"
 
 /* The ELF's compute-kernel range from its symbols; none without them. */
 static void resolve_compute_kernel_symbols(const char *path, uint64_t bias,
@@ -131,4 +132,5 @@ void pytorchsim_initialize_state(CPUArchState *env, const char *elf_path,
     if (t->lanes > 1) {
         t->lane_vreg = g_malloc0((t->lanes - 1) * t->lane_stride);
     }
+    pytorchsim_initialize_coprocessor(env);
 }

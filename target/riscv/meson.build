@@ -11,6 +11,7 @@ riscv_ss.add(gen)
 riscv_ss.add(files(
   'pytorchsim_state.c',
   'pytorchsim_machine_config.c',
+  'pytorchsim_coprocessor.c',
   'cpu.c',
   'cpu_helper.c',
   'csr.c',

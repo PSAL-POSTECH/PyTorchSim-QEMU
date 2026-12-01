@@ -240,9 +240,10 @@ CPUArchState *cpu_copy(CPUArchState *env)
 {
     CPUState *cpu = env_cpu(env);
 #ifdef TARGET_RISCV
-    if (env->pytorchsim.lanes > 1) {
+    if (env->pytorchsim.lanes > 1 || env->pytorchsim.instance) {
         error_report("pytorchsim: a guest thread (clone with CLONE_VM) is "
-                     "not supported with more than one lane");
+                     "not supported with more than one lane or a "
+                     "Coprocessor model");
         exit(EXIT_FAILURE);
     }
 #endif

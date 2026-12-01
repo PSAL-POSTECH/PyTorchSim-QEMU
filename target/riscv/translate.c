@@ -29,6 +29,7 @@
 #include "semihosting/semihost.h"
 
 #include "internals.h"
+#include "pytorchsim_coprocessor.h"
 
 #define HELPER_H "helper.h"
 #include "exec/helper-info.c.inc"
@@ -1211,7 +1212,38 @@ static uint32_t opcode_at(DisasContextBase *dcbase, target_ulong pc)
 /* The specification allows for longer insns, but not supported by qemu. */
 #define MAX_INSN_LEN  4
 
+/* Whether a custom-1/custom-2 insn is owned by the Coprocessor model. */
+static bool has_pytorchsim_model_p(const RISCVCPUConfig *cfg)
+{
+    return pytorchsim_is_coprocessor_enabled();
+}
+
+static bool decode_pytorchsim(DisasContext *ctx, uint32_t insn)
+{
+    const uint32_t opcode = insn & 0x7f;
+
+    if ((opcode != 0x2b && opcode != 0x5b) ||
+        !pytorchsim_is_coprocessor_instruction(insn)) {
+        return false;
+    }
+    if (opcode == 0x5b) {
+        if (ctx->mstatus_vs == EXT_STATUS_DISABLED || ctx->vill) {
+            return false;
+        }
+        if (extract32(insn, 12, 3) == 5 &&
+            ctx->mstatus_fs == EXT_STATUS_DISABLED) {
+            return false;
+        }
+        mark_vs_dirty(ctx);
+    }
+    decode_save_opc(ctx, 0);
+    gen_helper_pytorchsim_coprocessor(tcg_env, tcg_constant_i32(insn));
+    ctx->vstart_eq_zero = true;
+    return true;
+}
+
 const RISCVDecoder decoder_table[] = {
+    { has_pytorchsim_model_p, decode_pytorchsim },
     { always_true_p, decode_insn32 },
     { has_xthead_p, decode_xthead},
     { has_XVentanaCondOps_p, decode_XVentanaCodeOps},
