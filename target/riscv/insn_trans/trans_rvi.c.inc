@@ -138,6 +138,35 @@ static void gen_ctr_jalr(DisasContext *ctx, arg_jalr *a, TCGv dest)
 }
 #endif
 
+/* A single-entry target cache for an indirect jump, guessed at translation. */
+static void gen_jalr_predicted(DisasContext *ctx, arg_jalr *a, TCGv target_pc)
+{
+#ifdef CONFIG_USER_ONLY
+    CPURISCVState *env = cpu_env(ctx->cs);
+    target_ulong pred = (env->gpr[a->rs1] + a->imm) & ~(target_ulong)1;
+    target_ulong orig_pc_save = ctx->pc_save;
+    TCGLabel *miss;
+
+    if (get_xl(ctx) == MXL_RV32) {
+        pred = (int32_t)pred;
+    }
+    bool ret = (a->rs1 == 1 || a->rs1 == 5) && a->rd != 1 && a->rd != 5;
+
+    if (ret || ctx->goto_tb_used ||
+        !ctx->tb_state_kept || ctx->fcfi_enabled || ctx->bcfi_enabled ||
+        !tb_may_chain(ctx, pred) ||
+        (!riscv_cpu_allow_16bit_insn(ctx->cfg_ptr, ctx->priv_ver,
+                                     ctx->misa_ext) && (pred & 0x2))) {
+        return;
+    }
+    miss = gen_new_label();
+    tcg_gen_brcondi_tl(TCG_COND_NE, target_pc, pred, miss);
+    gen_goto_tb(ctx, 0, pred - ctx->base.pc_next);
+    ctx->pc_save = orig_pc_save;
+    gen_set_label(miss);
+#endif
+}
+
 static bool trans_jalr(DisasContext *ctx, arg_jalr *a)
 {
     TCGLabel *misaligned = NULL;
@@ -183,6 +212,7 @@ static bool trans_jalr(DisasContext *ctx, arg_jalr *a)
         }
     }
 
+    gen_jalr_predicted(ctx, a, target_pc);
     lookup_and_goto_ptr(ctx);
 
     if (misaligned) {
@@ -266,12 +296,50 @@ static void gen_setcond_i128(TCGv rl, TCGv rh,
     tcg_gen_movi_tl(rh, 0);
 }
 
+#define FWD_BRANCH_MAX 256
+
+/* A forward branch translated inside the TB, joined at its target. */
+static bool gen_branch_fwd(DisasContext *ctx, arg_b *a, TCGCond cond)
+{
+#ifdef CONFIG_USER_ONLY
+    target_ulong dest = ctx->base.pc_next + a->imm;
+
+    if (ctx->fwd_label || a->imm < (int)ctx->cur_insn_len ||
+        a->imm > FWD_BRANCH_MAX ||
+        !translator_is_same_page(&ctx->base, dest) ||
+        (tb_cflags(ctx->base.tb) & (CF_PCREL | CF_USE_ICOUNT)) ||
+        ctx->base.plugin_enabled || ctx->itrigger ||
+        get_xl(ctx) == MXL_RV128 ||
+        (!riscv_cpu_allow_16bit_insn(ctx->cfg_ptr, ctx->priv_ver,
+                                     ctx->misa_ext) && (a->imm & 0x3))) {
+        return false;
+    }
+
+    ctx->fwd_label = gen_new_label();
+    ctx->fwd_dest = dest;
+    ctx->fwd_tb_state_kept = ctx->tb_state_kept;
+    ctx->fwd_pc_save = ctx->pc_save;
+    riscv_tr_state_save(ctx, &ctx->fwd_state);
+    tcg_gen_brcond_tl(cond, get_gpr(ctx, a->rs1, EXT_SIGN),
+                      get_gpr(ctx, a->rs2, EXT_SIGN), ctx->fwd_label);
+    return true;
+#else
+    return false;
+#endif
+}
+
 static bool gen_branch(DisasContext *ctx, arg_b *a, TCGCond cond)
 {
-    TCGLabel *l = gen_new_label();
-    TCGv src1 = get_gpr(ctx, a->rs1, EXT_SIGN);
-    TCGv src2 = get_gpr(ctx, a->rs2, EXT_SIGN);
+    TCGLabel *l;
+    TCGv src1, src2;
     target_ulong orig_pc_save = ctx->pc_save;
+
+    if (gen_branch_fwd(ctx, a, cond)) {
+        return true;
+    }
+    l = gen_new_label();
+    src1 = get_gpr(ctx, a->rs1, EXT_SIGN);
+    src2 = get_gpr(ctx, a->rs2, EXT_SIGN);
 
     if (get_xl(ctx) == MXL_RV128) {
         TCGv src1h = get_gprh(ctx, a->rs1);
@@ -965,13 +1033,100 @@ static bool trans_fence_i(DisasContext *ctx, arg_fence_i *a)
     return true;
 }
 
-static bool do_csr_post(DisasContext *ctx)
+/* Whether an access to csr leaves every input of the translation unchanged. */
+static bool csr_keeps_tb(DisasContext *ctx, int csr, bool write)
+{
+#ifdef CONFIG_USER_ONLY
+    switch (csr) {
+    case CSR_FFLAGS:
+    case CSR_VXSAT:
+    case CSR_VXRM:
+    case CSR_VCSR:
+        return true;
+    case CSR_FRM:
+    case CSR_FCSR:
+    case CSR_VSTART:
+    case CSR_VL:
+    case CSR_VTYPE:
+    case CSR_VLENB:
+        return !write;
+    }
+#endif
+    return false;
+}
+
+static bool do_csr_post(DisasContext *ctx, int csr, bool write)
 {
     /* The helper may raise ILLEGAL_INSN -- record binv for unwind. */
     decode_save_opc(ctx, 0);
+    ctx->tb_state_kept = false;
+    if (csr_keeps_tb(ctx, csr, write)) {
+        return true;
+    }
     /* We may have changed important cpu state -- exit to main loop. */
     gen_update_pc(ctx, ctx->cur_insn_len);
     exit_tb(ctx);
+    ctx->base.is_jmp = DISAS_NORETURN;
+    return true;
+}
+
+/* The inline access riscv_csrrw makes for frm and reads of vl and vlenb. */
+static bool gen_csr_inline(DisasContext *ctx, int rc, TCGv dest, TCGv src,
+                           TCGv mask)
+{
+#ifdef CONFIG_USER_ONLY
+    TCGv old;
+
+    if (!ctx->cfg_ptr->ext_zicsr) {
+        return false;
+    }
+    switch (rc) {
+    case CSR_FRM:
+        old = tcg_temp_new();
+        if (dest) {
+            tcg_gen_ld_tl(old, tcg_env, offsetof(CPURISCVState, frm));
+        } else {
+            tcg_gen_movi_tl(old, 0);
+        }
+        if (src) {
+            TCGv t = tcg_temp_new();
+            TCGv u = tcg_temp_new();
+
+            tcg_gen_andc_tl(t, old, mask);
+            tcg_gen_and_tl(u, src, mask);
+            tcg_gen_or_tl(t, t, u);
+            tcg_gen_andi_tl(t, t, FSR_RD >> FSR_RD_SHIFT);
+            tcg_gen_st_tl(t, tcg_env, offsetof(CPURISCVState, frm));
+        }
+        if (dest) {
+            tcg_gen_mov_tl(dest, old);
+        }
+        return true;
+    case CSR_VL:
+    case CSR_VLENB:
+        if (src || !ctx->cfg_ptr->ext_zve32x) {
+            return false;
+        }
+        if (rc == CSR_VL) {
+            tcg_gen_mov_tl(dest, cpu_vl);
+        } else {
+            tcg_gen_movi_tl(dest, ctx->cfg_ptr->vlenb);
+        }
+        return true;
+    }
+#endif
+    return false;
+}
+
+/* fflags and fcsr in the compute-kernel range on the host-SIMD FP path stop
+ * the run. */
+static bool gen_stop_on_fflags(DisasContext *ctx, int rc)
+{
+    if (!ctx->fp_hard || (rc != CSR_FFLAGS && rc != CSR_FCSR)) {
+        return false;
+    }
+    gen_helper_pytorchsim_stop_on_fflags(tcg_env,
+                                         tcg_constant_tl(ctx->base.pc_next));
     ctx->base.is_jmp = DISAS_NORETURN;
     return true;
 }
@@ -981,19 +1136,31 @@ static bool do_csrr(DisasContext *ctx, int rd, int rc)
     TCGv dest = dest_gpr(ctx, rd);
     TCGv_i32 csr = tcg_constant_i32(rc);
 
+    if (gen_stop_on_fflags(ctx, rc)) {
+        return true;
+    }
     translator_io_start(&ctx->base);
-    gen_helper_csrr(dest, tcg_env, csr);
+    if (!gen_csr_inline(ctx, rc, dest, NULL, NULL)) {
+        gen_helper_csrr(dest, tcg_env, csr);
+    }
     gen_set_gpr(ctx, rd, dest);
-    return do_csr_post(ctx);
+    return do_csr_post(ctx, rc, false);
 }
 
 static bool do_csrw(DisasContext *ctx, int rc, TCGv src)
 {
     TCGv_i32 csr = tcg_constant_i32(rc);
+    TCGv mask = tcg_constant_tl(get_xl(ctx) == MXL_RV32 ? UINT32_MAX :
+                                                         (target_ulong)-1);
 
+    if (gen_stop_on_fflags(ctx, rc)) {
+        return true;
+    }
     translator_io_start(&ctx->base);
-    gen_helper_csrw(tcg_env, csr, src);
-    return do_csr_post(ctx);
+    if (!gen_csr_inline(ctx, rc, NULL, src, mask)) {
+        gen_helper_csrw(tcg_env, csr, src);
+    }
+    return do_csr_post(ctx, rc, true);
 }
 
 static bool do_csrrw(DisasContext *ctx, int rd, int rc, TCGv src, TCGv mask)
@@ -1001,10 +1168,15 @@ static bool do_csrrw(DisasContext *ctx, int rd, int rc, TCGv src, TCGv mask)
     TCGv dest = dest_gpr(ctx, rd);
     TCGv_i32 csr = tcg_constant_i32(rc);
 
+    if (gen_stop_on_fflags(ctx, rc)) {
+        return true;
+    }
     translator_io_start(&ctx->base);
-    gen_helper_csrrw(dest, tcg_env, csr, src, mask);
+    if (!gen_csr_inline(ctx, rc, dest, src, mask)) {
+        gen_helper_csrrw(dest, tcg_env, csr, src, mask);
+    }
     gen_set_gpr(ctx, rd, dest);
-    return do_csr_post(ctx);
+    return do_csr_post(ctx, rc, true);
 }
 
 static bool do_csrr_i128(DisasContext *ctx, int rd, int rc)
@@ -1017,7 +1189,7 @@ static bool do_csrr_i128(DisasContext *ctx, int rd, int rc)
     gen_helper_csrr_i128(destl, tcg_env, csr);
     tcg_gen_ld_tl(desth, tcg_env, offsetof(CPURISCVState, retxh));
     gen_set_gpr128(ctx, rd, destl, desth);
-    return do_csr_post(ctx);
+    return do_csr_post(ctx, -1, true);
 }
 
 static bool do_csrw_i128(DisasContext *ctx, int rc, TCGv srcl, TCGv srch)
@@ -1026,7 +1198,7 @@ static bool do_csrw_i128(DisasContext *ctx, int rc, TCGv srcl, TCGv srch)
 
     translator_io_start(&ctx->base);
     gen_helper_csrw_i128(tcg_env, csr, srcl, srch);
-    return do_csr_post(ctx);
+    return do_csr_post(ctx, -1, true);
 }
 
 static bool do_csrrw_i128(DisasContext *ctx, int rd, int rc,
@@ -1040,7 +1212,7 @@ static bool do_csrrw_i128(DisasContext *ctx, int rd, int rc,
     gen_helper_csrrw_i128(destl, tcg_env, csr, srcl, srch, maskl, maskh);
     tcg_gen_ld_tl(desth, tcg_env, offsetof(CPURISCVState, retxh));
     gen_set_gpr128(ctx, rd, destl, desth);
-    return do_csr_post(ctx);
+    return do_csr_post(ctx, -1, true);
 }
 
 static bool trans_csrrw(DisasContext *ctx, arg_csrrw *a)

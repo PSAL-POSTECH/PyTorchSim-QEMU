@@ -74,6 +74,12 @@ static inline int32_t vext_lmul(uint32_t desc)
     return sextract32(FIELD_EX32(simd_data(desc), VDATA, LMUL), 0, 3);
 }
 
+/* In a compute kernel (pytorchsim_state.h): the helper runs once per lane. */
+static inline uint32_t vext_lanes(uint32_t desc)
+{
+    return FIELD_EX32(simd_data(desc), VDATA, ALL_LANES);
+}
+
 static inline uint32_t vext_vm(uint32_t desc)
 {
     return FIELD_EX32(simd_data(desc), VDATA, VM);
@@ -93,6 +99,68 @@ static inline uint32_t vext_vta_all_1s(uint32_t desc)
 {
     return FIELD_EX32(simd_data(desc), VDATA, VTA_ALL_1S);
 }
+
+/*
+ * In a compute kernel (pytorchsim_state.h): an instruction runs on lanes
+ * 0..lanes-1.
+ */
+static inline uint32_t vext_nlanes(CPURISCVState *env, uint32_t desc)
+{
+#ifdef VEXT_ONE_LANE
+    return 1;
+#else
+    return vext_lanes(desc) ? env->pytorchsim.lanes : 1;
+#endif
+}
+
+/*
+ * env as an opaque value, so each lane loop loads its lane data afresh.
+ */
+static inline CPURISCVState *vext_opaque_env(CPURISCVState *env)
+{
+    asm volatile("" : "+r"(env));
+    return env;
+}
+
+/* Bytes from lane 0's register file to lane 1's. */
+static inline uintptr_t vext_lane_first_step(CPURISCVState *env)
+{
+    return (uintptr_t)env->pytorchsim.lane_vreg - (uintptr_t)env->vreg;
+}
+
+/*
+ * Lane l's copy of lane 0's register pointer p.
+ */
+static inline void *vext_lane_ptr(CPURISCVState *env, void *p, uint32_t l)
+{
+    return l ? (uint8_t *)p + vext_lane_first_step(env) +
+               (uintptr_t)(l - 1) * env->pytorchsim.lane_stride
+             : p;
+}
+
+#define VEXT_MOVE_(s, p)        ((p) = (void *)((uintptr_t)(p) + (s)))
+#define VEXT_MOVE1(s, a)        VEXT_MOVE_(s, a)
+#define VEXT_MOVE2(s, a, b)     VEXT_MOVE1(s, a), VEXT_MOVE_(s, b)
+#define VEXT_MOVE3(s, a, b, c)  VEXT_MOVE2(s, a, b), VEXT_MOVE_(s, c)
+#define VEXT_MOVE4(s, a, b, c, d) VEXT_MOVE3(s, a, b, c), VEXT_MOVE_(s, d)
+#define VEXT_NARGS_(a, b, c, d, n, ...) n
+#define VEXT_MOVE(s, ...)                                                     \
+    glue(VEXT_MOVE, VEXT_NARGS_(__VA_ARGS__, 4, 3, 2, 1, 0))(s, __VA_ARGS__)
+
+#define VEXT_VSTART_BACK(env, v)                                              \
+    ((env)->vstart != (v) ? (void)((env)->vstart = (v)) : (void)0)
+#define VEXT_LANES_(l, env, desc, VS, ...)                                   \
+    for (uintptr_t l##_step_ = vext_lane_first_step(vext_opaque_env(env)),    \
+                   l##_s_ = vext_opaque_env(env)->pytorchsim.lane_stride,     \
+                   l##_n_ = vext_nlanes(vext_opaque_env(env), desc),          \
+                   l##_vstart_ = (env)->vstart, l = 0;                        \
+         l < l##_n_;                                                          \
+         l++, (void)(VEXT_MOVE(l##_step_, __VA_ARGS__)), l##_step_ = l##_s_,  \
+         VS ? VEXT_VSTART_BACK(env, l##_vstart_) : (void)l##_vstart_)
+#define VEXT_FOR_LANES(l, env, desc, ...)                                     \
+    VEXT_LANES_(l, env, desc, 1, __VA_ARGS__)
+#define VEXT_FOR_LANES_NOVS(l, env, desc, ...)                                \
+    VEXT_LANES_(l, env, desc, 0, __VA_ARGS__)
 
 /*
  * Earlier designs (pre-0.9) had a varying number of bits
@@ -161,19 +229,21 @@ void HELPER(NAME)(void *vd, void *v0, void *vs2,       \
                                                        \
     VSTART_CHECK_EARLY_EXIT(env, vl);                  \
                                                        \
-    for (i = env->vstart; i < vl; i++) {               \
-        if (!vm && !vext_elem_mask(v0, i)) {           \
-            /* set masked-off elements to 1s */        \
-            vext_set_elems_1s(vd, vma, i * ESZ,        \
-                              (i + 1) * ESZ);          \
-            continue;                                  \
+    VEXT_FOR_LANES(l, env, desc, vd, v0, vs2) {        \
+        for (i = env->vstart; i < vl; i++) {           \
+            if (!vm && !vext_elem_mask(v0, i)) {       \
+                /* set masked-off elements to 1s */    \
+                vext_set_elems_1s(vd, vma, i * ESZ,    \
+                                  (i + 1) * ESZ);      \
+                continue;                              \
+            }                                          \
+            do_##NAME(vd, vs2, i);                     \
         }                                              \
-        do_##NAME(vd, vs2, i);                         \
+        /* set tail elements to 1s */                  \
+        vext_set_elems_1s(vd, vta, vl * ESZ,           \
+                          total_elems * ESZ);          \
     }                                                  \
     env->vstart = 0;                                   \
-    /* set tail elements to 1s */                      \
-    vext_set_elems_1s(vd, vta, vl * ESZ,               \
-                      total_elems * ESZ);              \
 }
 
 /* operation of two vector elements */
@@ -185,6 +255,61 @@ static void do_##NAME(void *vd, void *vs1, void *vs2, int i)    \
     TX1 s1 = *((T1 *)vs1 + HS1(i));                             \
     TX2 s2 = *((T2 *)vs2 + HS2(i));                             \
     *((TD *)vd + HD(i)) = OP(s2, s1);                           \
+}
+
+#define PYTORCHSIM_ROW_BYTES 32
+typedef void opivv_row_fn(void *vd, void *vs1, void *vs2, uint32_t n);
+typedef void opivx_row_fn(void *vd, target_long s1, void *vs2, uint32_t n);
+
+/*
+ * Inline, so that fn and row are inlined too.
+ */
+static inline QEMU_ALWAYS_INLINE void
+do_vext_vv_row(void *vd, void *v0, void *vs1, void *vs2,
+               CPURISCVState *env, uint32_t desc,
+               opivv2_fn *fn, opivv_row_fn *row, uint32_t esz)
+{
+    uint32_t vm = vext_vm(desc);
+    uint32_t vl = env->vl;
+    uint32_t total_elems = vext_get_total_elems(env, desc, esz);
+    uint32_t vta = vext_vta(desc);
+    uint32_t vma = vext_vma(desc);
+    uint32_t i;
+
+    VSTART_CHECK_EARLY_EXIT(env, vl);
+
+    if (row && !HOST_BIG_ENDIAN && vm && !vta && env->vstart == 0 &&
+        vl * esz == PYTORCHSIM_ROW_BYTES) {
+        VEXT_FOR_LANES_NOVS(l, env, desc, vd, vs1, vs2) {
+            row(vd, vs1, vs2, PYTORCHSIM_ROW_BYTES);
+        }
+    } else if (row && !HOST_BIG_ENDIAN && vm && !vta && env->vstart == 0) {
+        VEXT_FOR_LANES_NOVS(l, env, desc, vd, vs1, vs2) {
+            row(vd, vs1, vs2, vl * esz);
+        }
+    } else if (vm) {
+        VEXT_FOR_LANES(l, env, desc, vd, vs1, vs2) {
+            for (i = env->vstart; i < vl; i++) {
+                fn(vd, vs1, vs2, i);
+            }
+            /* set tail elements to 1s */
+            vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);
+        }
+    } else {
+        VEXT_FOR_LANES(l, env, desc, vd, v0, vs1, vs2) {
+            for (i = env->vstart; i < vl; i++) {
+                if (!vext_elem_mask(v0, i)) {
+                    /* set masked-off elements to 1s */
+                    vext_set_elems_1s(vd, vma, i * esz, (i + 1) * esz);
+                    continue;
+                }
+                fn(vd, vs1, vs2, i);
+            }
+            /* set tail elements to 1s */
+            vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);
+        }
+    }
+    env->vstart = 0;
 }
 
 void do_vext_vv(void *vd, void *v0, void *vs1, void *vs2,
@@ -212,6 +337,55 @@ static void do_##NAME(void *vd, target_long s1, void *vs2, int i)   \
 {                                                                   \
     TX2 s2 = *((T2 *)vs2 + HS2(i));                                 \
     *((TD *)vd + HD(i)) = OP(s2, (TX1)(T1)s1);                      \
+}
+
+/* Inline for the reason do_vext_vv_row is. */
+static inline QEMU_ALWAYS_INLINE void
+do_vext_vx_row(void *vd, void *v0, target_long s1, void *vs2,
+               CPURISCVState *env, uint32_t desc,
+               opivx2_fn fn, opivx_row_fn *row, uint32_t esz)
+{
+    uint32_t vm = vext_vm(desc);
+    uint32_t vl = env->vl;
+    uint32_t total_elems = vext_get_total_elems(env, desc, esz);
+    uint32_t vta = vext_vta(desc);
+    uint32_t vma = vext_vma(desc);
+    uint32_t i;
+
+    VSTART_CHECK_EARLY_EXIT(env, vl);
+
+    if (row && !HOST_BIG_ENDIAN && vm && !vta && env->vstart == 0 &&
+        vl * esz == PYTORCHSIM_ROW_BYTES) {
+        VEXT_FOR_LANES_NOVS(l, env, desc, vd, vs2) {
+            row(vd, s1, vs2, PYTORCHSIM_ROW_BYTES);
+        }
+    } else if (row && !HOST_BIG_ENDIAN && vm && !vta && env->vstart == 0) {
+        VEXT_FOR_LANES_NOVS(l, env, desc, vd, vs2) {
+            row(vd, s1, vs2, vl * esz);
+        }
+    } else if (vm) {
+        VEXT_FOR_LANES(l, env, desc, vd, vs2) {
+            for (i = env->vstart; i < vl; i++) {
+                fn(vd, s1, vs2, i);
+            }
+            /* set tail elements to 1s */
+            vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);
+        }
+    } else {
+        VEXT_FOR_LANES(l, env, desc, vd, v0, vs2) {
+            for (i = env->vstart; i < vl; i++) {
+                if (!vext_elem_mask(v0, i)) {
+                    /* set masked-off elements to 1s */
+                    vext_set_elems_1s(vd, vma, i * esz, (i + 1) * esz);
+                    continue;
+                }
+                fn(vd, s1, vs2, i);
+            }
+            /* set tail elements to 1s */
+            vext_set_elems_1s(vd, vta, vl * esz, total_elems * esz);
+        }
+    }
+    env->vstart = 0;
 }
 
 void do_vext_vx(void *vd, void *v0, target_long s1, void *vs2,

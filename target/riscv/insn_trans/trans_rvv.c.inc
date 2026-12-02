@@ -100,6 +100,13 @@ static bool require_scale_rvfmin(DisasContext *s)
     }
 }
 
+/* Zvfp8: fp8 at SEW=8 is storage only; only its conversions are accepted. */
+static bool require_fp8(DisasContext *s)
+{
+    return s->mstatus_fs != EXT_STATUS_DISABLED && s->sew == MO_8 &&
+           s->cfg_ptr->ext_zvfp8;
+}
+
 /*
  * Source and destination vector register groups cannot overlap source mask
  * register:
@@ -182,73 +189,133 @@ static bool require_noover(const int8_t dst, const int8_t dst_lmul,
     return !is_overlapped(dst, dst_size, src, src_size);
 }
 
-static bool do_vsetvl(DisasContext *s, int rd, int rs1, TCGv s2)
+/* The vector fields of the translation for a valid vtype, vl unknown. */
+static void translate_for_vtype(DisasContext *s, target_ulong vtype)
 {
-    TCGv s1, dst;
+    s->vill = false;
+    s->vtype = vtype;
+    s->sew = FIELD_EX64(vtype, VTYPE, VSEW);
+    s->lmul = sextract32(FIELD_EX64(vtype, VTYPE, VLMUL), 0, 3);
+    s->vta = FIELD_EX64(vtype, VTYPE, VTA) && s->cfg_vta_all_1s;
+    s->vma = FIELD_EX64(vtype, VTYPE, VMA) && s->cfg_ptr->rvv_ma_all_1s;
+    s->vl_eq_vlmax = false;
+}
+
+/* helper_vsetvl inline for a vtype known valid here. */
+static void gen_vsetvl_inline(DisasContext *s, int rd, TCGv dst, TCGv s1,
+                              target_ulong vtype, bool avl_const)
+{
+    int8_t lmul = sextract32(FIELD_EX64(vtype, VTYPE, VLMUL), 0, 3);
+    uint32_t vlmax = vext_get_vlmax(s->cfg_ptr->vlenb,
+                                    FIELD_EX64(vtype, VTYPE, VSEW), lmul);
+    TCGv t = tcg_constant_tl(vlmax);
+
+    if (s->cfg_ptr->rvv_vl_half_avl) {
+        TCGv half = tcg_temp_new();
+
+        tcg_gen_addi_tl(half, s1, 1);
+        tcg_gen_shri_tl(half, half, 1);
+        t = tcg_temp_new();
+        tcg_gen_movcond_tl(TCG_COND_LTU, t, s1,
+                           tcg_constant_tl(2 * (target_ulong)vlmax), half,
+                           tcg_constant_tl(vlmax));
+    }
+    tcg_gen_movcond_tl(TCG_COND_LEU, dst, s1, tcg_constant_tl(vlmax), s1, t);
+    tcg_gen_mov_tl(cpu_vl, dst);
+    tcg_gen_movi_tl(cpu_vtype, vtype);
+    tcg_gen_movi_tl(cpu_vstart, 0);
+    if (s->vill) {
+        tcg_gen_st8_tl(s->zero, tcg_env, offsetof(CPURISCVState, vill));
+    }
+    gen_set_gpr(s, rd, dst);
+    finalize_rvv_inst(s);
+    translate_for_vtype(s, vtype);
+    s->vl_runtime = !avl_const;
+}
+
+/* vsetvl, vsetvli, vsetivli: inline when the vtype is valid or this TB's. */
+static bool do_vsetvl_common(DisasContext *s, int rd, TCGv s1, TCGv s2,
+                             bool imm, target_ulong zimm, bool x0,
+                             bool avl_const)
+{
+    TCGv dst = dest_gpr(s, rd);
+#ifdef CONFIG_USER_ONLY
+    bool may_inline = !(x0 && s->cfg_ptr->rvv_vsetvl_x0_vill);
+#else
+    bool may_inline = false;
+#endif
+
+    if (imm && may_inline && !vext_vtype_ill(s->cfg_ptr, zimm, get_xlen(s))) {
+        gen_vsetvl_inline(s, rd, dst, s1, zimm, avl_const);
+        return true;
+    }
+    if (!imm && may_inline && !s->vill) {
+        TCGLabel *same = gen_new_label();
+        target_ulong orig_pc_save = s->pc_save;
+        RISCVExtStatus orig_vs = s->mstatus_vs;
+
+        tcg_gen_brcondi_tl(TCG_COND_EQ, s2, s->vtype, same);
+        gen_helper_vsetvl(dst, tcg_env, s1, s2, tcg_constant_tl(x0));
+        gen_set_gpr(s, rd, dst);
+        mark_vs_dirty(s);
+        gen_update_pc(s, s->cur_insn_len);
+        lookup_and_goto_ptr(s);
+        s->pc_save = orig_pc_save;
+        s->mstatus_vs = orig_vs;
+        gen_set_label(same);
+        gen_vsetvl_inline(s, rd, dst, s1, s->vtype, avl_const);
+        return true;
+    }
+    gen_helper_vsetvl(dst, tcg_env, s1, s2, tcg_constant_tl(x0));
+    gen_set_gpr(s, rd, dst);
+    finalize_rvv_inst(s);
+    gen_update_pc(s, s->cur_insn_len);
+    lookup_and_goto_ptr(s);
+    s->base.is_jmp = DISAS_NORETURN;
+    return true;
+}
+
+static bool do_vsetvl(DisasContext *s, int rd, int rs1, TCGv s2, bool imm,
+                      target_ulong zimm)
+{
+    TCGv s1;
 
     if (!require_rvv(s) || !s->cfg_ptr->ext_zve32x) {
         return false;
     }
-
-    dst = dest_gpr(s, rd);
 
     if (rd == 0 && rs1 == 0) {
         s1 = tcg_temp_new();
         tcg_gen_mov_tl(s1, cpu_vl);
     } else if (rs1 == 0) {
-        /* As the mask is at least one bit, RV_VLEN_MAX is >= VLMAX */
         s1 = tcg_constant_tl(RV_VLEN_MAX);
     } else {
         s1 = get_gpr(s, rs1, EXT_ZERO);
     }
-
-    gen_helper_vsetvl(dst, tcg_env, s1, s2, tcg_constant_tl((int) (rd == 0 && rs1 == 0)));
-    gen_set_gpr(s, rd, dst);
-    finalize_rvv_inst(s);
-
-    gen_update_pc(s, s->cur_insn_len);
-    lookup_and_goto_ptr(s);
-    s->base.is_jmp = DISAS_NORETURN;
-    return true;
-}
-
-static bool do_vsetivli(DisasContext *s, int rd, TCGv s1, TCGv s2)
-{
-    TCGv dst;
-
-    if (!require_rvv(s) || !s->cfg_ptr->ext_zve32x) {
-        return false;
-    }
-
-    dst = dest_gpr(s, rd);
-
-    gen_helper_vsetvl(dst, tcg_env, s1, s2, tcg_constant_tl(0));
-    gen_set_gpr(s, rd, dst);
-    finalize_rvv_inst(s);
-    gen_update_pc(s, s->cur_insn_len);
-    lookup_and_goto_ptr(s);
-    s->base.is_jmp = DISAS_NORETURN;
-
-    return true;
+    return do_vsetvl_common(s, rd, s1, s2, imm, zimm, rd == 0 && rs1 == 0,
+                            rd != 0 && rs1 == 0);
 }
 
 static bool trans_vsetvl(DisasContext *s, arg_vsetvl *a)
 {
     TCGv s2 = get_gpr(s, a->rs2, EXT_ZERO);
-    return do_vsetvl(s, a->rd, a->rs1, s2);
+    return do_vsetvl(s, a->rd, a->rs1, s2, false, 0);
 }
 
 static bool trans_vsetvli(DisasContext *s, arg_vsetvli *a)
 {
     TCGv s2 = tcg_constant_tl(a->zimm);
-    return do_vsetvl(s, a->rd, a->rs1, s2);
+    return do_vsetvl(s, a->rd, a->rs1, s2, true, a->zimm);
 }
 
 static bool trans_vsetivli(DisasContext *s, arg_vsetivli *a)
 {
-    TCGv s1 = tcg_constant_tl(a->rs1);
-    TCGv s2 = tcg_constant_tl(a->zimm);
-    return do_vsetivli(s, a->rd, s1, s2);
+    if (!require_rvv(s) || !s->cfg_ptr->ext_zve32x) {
+        return false;
+    }
+    return do_vsetvl_common(s, a->rd, tcg_constant_tl(a->rs1),
+                            tcg_constant_tl(a->zimm), true, a->zimm, false,
+                            true);
 }
 
 /* vector register offset from env */
@@ -739,7 +806,7 @@ static bool ldst_us_trans(uint32_t vd, uint32_t rs1, uint32_t data,
 
 static bool ld_us_op(DisasContext *s, arg_r2nfvm *a, uint8_t eew)
 {
-    uint32_t data = 0;
+    uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel);
     gen_helper_ldst_us *fn;
     static gen_helper_ldst_us * const fns[2][4] = {
         /* masked unit stride load */
@@ -783,7 +850,7 @@ GEN_VEXT_TRANS(vle64_v, MO_64, r2nfvm, ld_us_op, ld_us_check)
 
 static bool st_us_op(DisasContext *s, arg_r2nfvm *a, uint8_t eew)
 {
-    uint32_t data = 0;
+    uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel);
     gen_helper_ldst_us *fn;
     static gen_helper_ldst_us * const fns[2][4] = {
         /* masked unit stride store */
@@ -823,7 +890,7 @@ GEN_VEXT_TRANS(vse64_v, MO_64, r2nfvm, st_us_op, st_us_check)
  */
 static bool ld_us_mask_op(DisasContext *s, arg_vlm_v *a, uint8_t eew)
 {
-    uint32_t data = 0;
+    uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel);
     gen_helper_ldst_us *fn = gen_helper_vlm_v;
 
     /* EMUL = 1, NFIELDS = 1 */
@@ -844,7 +911,7 @@ static bool ld_us_mask_check(DisasContext *s, arg_vlm_v *a, uint8_t eew)
 
 static bool st_us_mask_op(DisasContext *s, arg_vsm_v *a, uint8_t eew)
 {
-    uint32_t data = 0;
+    uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel);
     gen_helper_ldst_us *fn = gen_helper_vsm_v;
 
     /* EMUL = 1, NFIELDS = 1 */
@@ -897,7 +964,7 @@ static bool ldst_stride_trans(uint32_t vd, uint32_t rs1, uint32_t rs2,
 
 static bool ld_stride_op(DisasContext *s, arg_rnfvm *a, uint8_t eew)
 {
-    uint32_t data = 0;
+    uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel);
     gen_helper_ldst_stride *fn;
     static gen_helper_ldst_stride * const fns[4] = {
         gen_helper_vlse8_v, gen_helper_vlse16_v,
@@ -932,7 +999,7 @@ GEN_VEXT_TRANS(vlse64_v, MO_64, rnfvm, ld_stride_op, ld_stride_check)
 
 static bool st_stride_op(DisasContext *s, arg_rnfvm *a, uint8_t eew)
 {
-    uint32_t data = 0;
+    uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel);
     gen_helper_ldst_stride *fn;
     static gen_helper_ldst_stride * const fns[4] = {
         /* masked stride store */
@@ -999,7 +1066,7 @@ static bool ldst_index_trans(uint32_t vd, uint32_t rs1, uint32_t vs2,
 
 static bool ld_index_op(DisasContext *s, arg_rnfvm *a, uint8_t eew)
 {
-    uint32_t data = 0;
+    uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel);
     gen_helper_ldst_index *fn;
     static gen_helper_ldst_index * const fns[4][4] = {
         /*
@@ -1054,7 +1121,7 @@ GEN_VEXT_TRANS(vlxei64_v, MO_64, rnfvm, ld_index_op, ld_index_check)
 
 static bool st_index_op(DisasContext *s, arg_rnfvm *a, uint8_t eew)
 {
-    uint32_t data = 0;
+    uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel);
     gen_helper_ldst_index *fn;
     static gen_helper_ldst_index * const fns[4][4] = {
         /*
@@ -1138,7 +1205,7 @@ static bool ldff_trans(uint32_t vd, uint32_t rs1, uint32_t data,
 
 static bool ldff_op(DisasContext *s, arg_r2nfvm *a, uint8_t eew)
 {
-    uint32_t data = 0;
+    uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel);
     gen_helper_ldst_us *fn;
     static gen_helper_ldst_us * const fns[4] = {
         gen_helper_vle8ff_v, gen_helper_vle16ff_v,
@@ -1186,7 +1253,7 @@ static bool ldst_whole_trans(uint32_t vd, uint32_t rs1, uint32_t nf,
      *   memory instruction.
      */
 
-    bool use_helper_fn = !(s->vstart_eq_zero) ||
+    bool use_helper_fn = !(s->vstart_eq_zero) || s->is_compute_kernel ||
                           (TCG_TARGET_REG_BITS == 32 && log2_esz == 3);
 
     if (!use_helper_fn) {
@@ -1241,7 +1308,8 @@ static bool ldst_whole_trans(uint32_t vd, uint32_t rs1, uint32_t nf,
         TCGv_ptr dest;
         TCGv base;
         TCGv_i32 desc;
-        uint32_t data = FIELD_DP32(0, VDATA, NF, nf);
+        uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel);
+        data = FIELD_DP32(data, VDATA, NF, nf);
         data = FIELD_DP32(data, VDATA, VM, 1);
         dest = tcg_temp_new_ptr();
         desc = tcg_constant_i32(simd_desc(s->cfg_ptr->vlenb,
@@ -1330,7 +1398,7 @@ do_opivv_gvec(DisasContext *s, arg_rmrr *a, GVecGen3Fn *gvec_fn,
                 vreg_ofs(s, a->rs2), vreg_ofs(s, a->rs1),
                 MAXSZ(s), MAXSZ(s));
     } else {
-        uint32_t data = 0;
+        uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel);
 
         data = FIELD_DP32(data, VDATA, VM, a->vm);
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);
@@ -1371,7 +1439,7 @@ static bool opivx_trans(uint32_t vd, uint32_t rs1, uint32_t vs2, uint32_t vm,
     TCGv_ptr dest, src2, mask;
     TCGv src1;
     TCGv_i32 desc;
-    uint32_t data = 0;
+    uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel);
 
     dest = tcg_temp_new_ptr();
     mask = tcg_temp_new_ptr();
@@ -1529,7 +1597,7 @@ static bool opivi_trans(uint32_t vd, uint32_t imm, uint32_t vs2, uint32_t vm,
     TCGv_ptr dest, src2, mask;
     TCGv src1;
     TCGv_i32 desc;
-    uint32_t data = 0;
+    uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel);
 
     dest = tcg_temp_new_ptr();
     mask = tcg_temp_new_ptr();
@@ -1621,7 +1689,7 @@ static bool do_opivv_widen(DisasContext *s, arg_rmrr *a,
                            bool (*checkfn)(DisasContext *, arg_rmrr *))
 {
     if (checkfn(s, a)) {
-        uint32_t data = 0;
+        uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel);
 
         data = FIELD_DP32(data, VDATA, VM, a->vm);
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);
@@ -1702,7 +1770,7 @@ static bool do_opiwv_widen(DisasContext *s, arg_rmrr *a,
                            gen_helper_gvec_4_ptr *fn)
 {
     if (opiwv_widen_check(s, a)) {
-        uint32_t data = 0;
+        uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel);
 
         data = FIELD_DP32(data, VDATA, VM, a->vm);
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);
@@ -1771,7 +1839,7 @@ GEN_OPIWX_WIDEN_TRANS(vwsub_wx)
 static bool opivv_trans(uint32_t vd, uint32_t vs1, uint32_t vs2, uint32_t vm,
                         gen_helper_gvec_4_ptr *fn, DisasContext *s)
 {
-    uint32_t data = 0;
+    uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel);
 
     data = FIELD_DP32(data, VDATA, VM, vm);
     data = FIELD_DP32(data, VDATA, LMUL, s->lmul);
@@ -1954,7 +2022,7 @@ static bool opiwv_narrow_check(DisasContext *s, arg_rmrr *a)
 static bool trans_##NAME(DisasContext *s, arg_rmrr *a)             \
 {                                                                  \
     if (opiwv_narrow_check(s, a)) {                                \
-        uint32_t data = 0;                                         \
+        uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel); \
         static gen_helper_gvec_4_ptr * const fns[3] = {            \
             gen_helper_##NAME##_b,                                 \
             gen_helper_##NAME##_h,                                 \
@@ -2162,7 +2230,9 @@ static bool trans_vmv_v_v(DisasContext *s, arg_vmv_v_v *a)
                              vreg_ofs(s, a->rs1),
                              MAXSZ(s), MAXSZ(s));
         } else {
-            uint32_t data = FIELD_DP32(0, VDATA, LMUL, s->lmul);
+            uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES,
+                                       s->is_compute_kernel);
+            data = FIELD_DP32(data, VDATA, LMUL, s->lmul);
             data = FIELD_DP32(data, VDATA, VTA, s->vta);
             static gen_helper_gvec_2_ptr * const fns[4] = {
                 gen_helper_vmv_v_v_b, gen_helper_vmv_v_v_h,
@@ -2205,7 +2275,9 @@ static bool trans_vmv_v_x(DisasContext *s, arg_vmv_v_x *a)
             TCGv_i32 desc;
             TCGv_i64 s1_i64 = tcg_temp_new_i64();
             TCGv_ptr dest = tcg_temp_new_ptr();
-            uint32_t data = FIELD_DP32(0, VDATA, LMUL, s->lmul);
+            uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES,
+                                       s->is_compute_kernel);
+            data = FIELD_DP32(data, VDATA, LMUL, s->lmul);
             data = FIELD_DP32(data, VDATA, VTA, s->vta);
             static gen_helper_vmv_vx * const fns[4] = {
                 gen_helper_vmv_v_x_b, gen_helper_vmv_v_x_h,
@@ -2239,7 +2311,9 @@ static bool trans_vmv_v_i(DisasContext *s, arg_vmv_v_i *a)
             TCGv_i32 desc;
             TCGv_i64 s1;
             TCGv_ptr dest;
-            uint32_t data = FIELD_DP32(0, VDATA, LMUL, s->lmul);
+            uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES,
+                                       s->is_compute_kernel);
+            data = FIELD_DP32(data, VDATA, LMUL, s->lmul);
             data = FIELD_DP32(data, VDATA, VTA, s->vta);
             static gen_helper_vmv_vx * const fns[4] = {
                 gen_helper_vmv_v_x_b, gen_helper_vmv_v_x_h,
@@ -2381,7 +2455,7 @@ static bool opfvv_check(DisasContext *s, arg_rmrr *a)
 static bool trans_##NAME(DisasContext *s, arg_rmrr *a)             \
 {                                                                  \
     if (CHECK(s, a)) {                                             \
-        uint32_t data = 0;                                         \
+        uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel); \
         static gen_helper_gvec_4_ptr * const fns[3] = {            \
             gen_helper_##NAME##_h,                                 \
             gen_helper_##NAME##_w,                                 \
@@ -2456,7 +2530,7 @@ static bool opfvf_check(DisasContext *s, arg_rmrr *a)
 static bool trans_##NAME(DisasContext *s, arg_rmrr *a)            \
 {                                                                 \
     if (CHECK(s, a)) {                                            \
-        uint32_t data = 0;                                        \
+        uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel); \
         static gen_helper_opfvf *const fns[3] = {                 \
             gen_helper_##NAME##_h,                                \
             gen_helper_##NAME##_w,                                \
@@ -2505,7 +2579,7 @@ static bool opfvv_overwrite_widen_check(DisasContext *s, arg_rmrr *a)
 static bool trans_##NAME(DisasContext *s, arg_rmrr *a)           \
 {                                                                \
     if (CHECK(s, a)) {                                           \
-        uint32_t data = 0;                                       \
+        uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel); \
         static gen_helper_gvec_4_ptr * const fns[2] = {          \
             gen_helper_##NAME##_h, gen_helper_##NAME##_w,        \
         };                                                       \
@@ -2554,7 +2628,7 @@ static bool opfvf_overwrite_widen_check(DisasContext *s, arg_rmrr *a)
 static bool trans_##NAME(DisasContext *s, arg_rmrr *a)           \
 {                                                                \
     if (CHECK(s, a)) {                                           \
-        uint32_t data = 0;                                       \
+        uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel); \
         static gen_helper_opfvf *const fns[2] = {                \
             gen_helper_##NAME##_h, gen_helper_##NAME##_w,        \
         };                                                       \
@@ -2586,7 +2660,7 @@ static bool opfwv_widen_check(DisasContext *s, arg_rmrr *a)
 static bool trans_##NAME(DisasContext *s, arg_rmrr *a)             \
 {                                                                  \
     if (opfwv_widen_check(s, a)) {                                 \
-        uint32_t data = 0;                                         \
+        uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel); \
         static gen_helper_gvec_4_ptr * const fns[2] = {            \
             gen_helper_##NAME##_h, gen_helper_##NAME##_w,          \
         };                                                         \
@@ -2625,7 +2699,7 @@ static bool opfwf_widen_check(DisasContext *s, arg_rmrr *a)
 static bool trans_##NAME(DisasContext *s, arg_rmrr *a)           \
 {                                                                \
     if (opfwf_widen_check(s, a)) {                               \
-        uint32_t data = 0;                                       \
+        uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel); \
         static gen_helper_opfvf *const fns[2] = {                \
             gen_helper_##NAME##_h, gen_helper_##NAME##_w,        \
         };                                                       \
@@ -2703,7 +2777,7 @@ static bool do_opfv(DisasContext *s, arg_rmr *a,
                     int rm)
 {
     if (checkfn(s, a)) {
-        uint32_t data = 0;
+        uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel);
         gen_set_rm_chkfrm(s, rm);
 
         data = FIELD_DP32(data, VDATA, VM, a->vm);
@@ -2728,7 +2802,7 @@ static bool trans_##NAME(DisasContext *s, arg_rmr *a)  \
         gen_helper_##NAME##_w,                         \
         gen_helper_##NAME##_d                          \
     };                                                 \
-    return do_opfv(s, a, fns[s->sew - 1], CHECK, FRM); \
+    return do_opfv(s, a, s->sew ? fns[s->sew - 1] : NULL, CHECK, FRM); \
 }
 
 GEN_OPFV_TRANS(vfsqrt_v, opfv_check, RISCV_FRM_DYN)
@@ -2804,7 +2878,9 @@ static bool trans_vfmv_v_f(DisasContext *s, arg_vfmv_v_f *a)
         } else {
             TCGv_ptr dest;
             TCGv_i32 desc;
-            uint32_t data = FIELD_DP32(0, VDATA, LMUL, s->lmul);
+            uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES,
+                                       s->is_compute_kernel);
+            data = FIELD_DP32(data, VDATA, LMUL, s->lmul);
             data = FIELD_DP32(data, VDATA, VTA, s->vta);
             data = FIELD_DP32(data, VDATA, VMA, s->vma);
             static gen_helper_vmv_vx * const fns[3] = {
@@ -2839,7 +2915,7 @@ static bool trans_##NAME(DisasContext *s, arg_rmr *a)       \
         gen_helper_##HELPER##_w,                            \
         gen_helper_##HELPER##_d                             \
     };                                                      \
-    return do_opfv(s, a, fns[s->sew - 1], opfv_check, FRM); \
+    return do_opfv(s, a, s->sew ? fns[s->sew - 1] : NULL, opfv_check, FRM); \
 }
 
 GEN_OPFV_CVT_TRANS(vfcvt_xu_f_v, vfcvt_xu_f_v, RISCV_FRM_DYN)
@@ -2849,6 +2925,23 @@ GEN_OPFV_CVT_TRANS(vfcvt_f_x_v, vfcvt_f_x_v, RISCV_FRM_DYN)
 /* Reuse the helper functions from vfcvt.xu.f.v and vfcvt.x.f.v */
 GEN_OPFV_CVT_TRANS(vfcvt_rtz_xu_f_v, vfcvt_xu_f_v, RISCV_FRM_RTZ)
 GEN_OPFV_CVT_TRANS(vfcvt_rtz_x_f_v, vfcvt_x_f_v, RISCV_FRM_RTZ)
+
+/* Zvfp8: one SEW=8 conversion, its checks done by the caller */
+static bool gen_fp8_cvt(DisasContext *s, arg_rmr *a, gen_helper_gvec_3_ptr *fn)
+{
+    uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel);
+
+    gen_set_rm_chkfrm(s, RISCV_FRM_DYN);
+    data = FIELD_DP32(data, VDATA, VM, a->vm);
+    data = FIELD_DP32(data, VDATA, LMUL, s->lmul);
+    data = FIELD_DP32(data, VDATA, VTA, s->vta);
+    data = FIELD_DP32(data, VDATA, VMA, s->vma);
+    tcg_gen_gvec_3_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),
+                       vreg_ofs(s, a->rs2), tcg_env, s->cfg_ptr->vlenb,
+                       s->cfg_ptr->vlenb, data, fn);
+    finalize_rvv_inst(s);
+    return true;
+}
 
 /* Widening Floating-Point/Integer Type-Convert Instructions */
 
@@ -2880,7 +2973,7 @@ static bool opffv_widen_check(DisasContext *s, arg_rmr *a)
 static bool trans_##NAME(DisasContext *s, arg_rmr *a)              \
 {                                                                  \
     if (CHECK(s, a)) {                                             \
-        uint32_t data = 0;                                         \
+        uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel); \
         static gen_helper_gvec_3_ptr * const fns[2] = {            \
             gen_helper_##HELPER##_h,                               \
             gen_helper_##HELPER##_w,                               \
@@ -2906,8 +2999,19 @@ GEN_OPFV_WIDEN_TRANS(vfwcvt_xu_f_v, opxfv_widen_check, vfwcvt_xu_f_v,
                      RISCV_FRM_DYN)
 GEN_OPFV_WIDEN_TRANS(vfwcvt_x_f_v, opxfv_widen_check, vfwcvt_x_f_v,
                      RISCV_FRM_DYN)
-GEN_OPFV_WIDEN_TRANS(vfwcvt_f_f_v, opffv_widen_check, vfwcvt_f_f_v,
+GEN_OPFV_WIDEN_TRANS(vfwcvt_f_f_v_hw, opffv_widen_check, vfwcvt_f_f_v,
                      RISCV_FRM_DYN)
+
+/* Zvfp8: e8 is fp8 -> f16, Zfh needed too (Spike insns/vfwcvt_f_f_v.h) */
+static bool trans_vfwcvt_f_f_v(DisasContext *s, arg_rmr *a)
+{
+    if (s->sew == MO_8) {
+        return opfv_widen_check(s, a) && require_fp8(s) &&
+               s->cfg_ptr->ext_zfh &&
+               gen_fp8_cvt(s, a, gen_helper_vfwcvt_f_f_v_b);
+    }
+    return trans_vfwcvt_f_f_v_hw(s, a);
+}
 /* Reuse the helper functions from vfwcvt.xu.f.v and vfwcvt.x.f.v */
 GEN_OPFV_WIDEN_TRANS(vfwcvt_rtz_xu_f_v, opxfv_widen_check, vfwcvt_xu_f_v,
                      RISCV_FRM_RTZ)
@@ -2927,7 +3031,7 @@ static bool opfxv_widen_check(DisasContext *s, arg_rmr *a)
 static bool trans_##NAME(DisasContext *s, arg_rmr *a)              \
 {                                                                  \
     if (opfxv_widen_check(s, a)) {                                 \
-        uint32_t data = 0;                                         \
+        uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel); \
         static gen_helper_gvec_3_ptr * const fns[3] = {            \
             gen_helper_##NAME##_b,                                 \
             gen_helper_##NAME##_h,                                 \
@@ -2992,7 +3096,7 @@ static bool opffv_rod_narrow_check(DisasContext *s, arg_rmr *a)
 static bool trans_##NAME(DisasContext *s, arg_rmr *a)              \
 {                                                                  \
     if (CHECK(s, a)) {                                             \
-        uint32_t data = 0;                                         \
+        uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel); \
         static gen_helper_gvec_3_ptr * const fns[2] = {            \
             gen_helper_##HELPER##_h,                               \
             gen_helper_##HELPER##_w,                               \
@@ -3018,8 +3122,19 @@ GEN_OPFV_NARROW_TRANS(vfncvt_f_xu_w, opfxv_narrow_check, vfncvt_f_xu_w,
                       RISCV_FRM_DYN)
 GEN_OPFV_NARROW_TRANS(vfncvt_f_x_w, opfxv_narrow_check, vfncvt_f_x_w,
                       RISCV_FRM_DYN)
-GEN_OPFV_NARROW_TRANS(vfncvt_f_f_w, opffv_narrow_check, vfncvt_f_f_w,
+GEN_OPFV_NARROW_TRANS(vfncvt_f_f_w_hw, opffv_narrow_check, vfncvt_f_f_w,
                       RISCV_FRM_DYN)
+
+/* Zvfp8: e8 is f16 -> fp8, Zfh needed too (Spike insns/vfncvt_f_f_w.h) */
+static bool trans_vfncvt_f_f_w(DisasContext *s, arg_rmr *a)
+{
+    if (s->sew == MO_8) {
+        return opfv_narrow_check(s, a) && require_fp8(s) &&
+               s->cfg_ptr->ext_zfh &&
+               gen_fp8_cvt(s, a, gen_helper_vfncvt_f_f_w_b);
+    }
+    return trans_vfncvt_f_f_w_hw(s, a);
+}
 /* Reuse the helper function from vfncvt.f.f.w */
 GEN_OPFV_NARROW_TRANS(vfncvt_rod_f_f_w, opffv_rod_narrow_check, vfncvt_f_f_w,
                       RISCV_FRM_ROD)
@@ -3037,7 +3152,7 @@ static bool opxfv_narrow_check(DisasContext *s, arg_rmr *a)
 static bool trans_##NAME(DisasContext *s, arg_rmr *a)              \
 {                                                                  \
     if (opxfv_narrow_check(s, a)) {                                \
-        uint32_t data = 0;                                         \
+        uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel); \
         static gen_helper_gvec_3_ptr * const fns[3] = {            \
             gen_helper_##HELPER##_b,                               \
             gen_helper_##HELPER##_h,                               \
@@ -3065,6 +3180,36 @@ GEN_OPXFV_NARROW_TRANS(vfncvt_x_f_w, vfncvt_x_f_w, RISCV_FRM_DYN)
 /* Reuse the helper functions from vfncvt.xu.f.w and vfncvt.x.f.w */
 GEN_OPXFV_NARROW_TRANS(vfncvt_rtz_xu_f_w, vfncvt_xu_f_w, RISCV_FRM_RTZ)
 GEN_OPXFV_NARROW_TRANS(vfncvt_rtz_x_f_w, vfncvt_x_f_w, RISCV_FRM_RTZ)
+
+/* Zvfp8 quarter narrowing f32 -> fp8 (Spike VI_CHECK_QDS). */
+static bool opfqv_narrow_check(DisasContext *s, arg_rmr *a)
+{
+    bool ok = require_rvv(s) &&
+              vext_check_isa_ill(s) &&
+              require_fp8(s) &&
+              (s->lmul <= 1) &&
+              (32 <= s->cfg_ptr->elen) &&
+              require_align(a->rs2, s->lmul + 2) &&
+              require_align(a->rd, s->lmul) &&
+              require_vm(a->vm, a->rd);
+
+    if (ok && a->rd != a->rs2) {
+        ok = require_noover(a->rd, s->lmul, a->rs2, s->lmul + 2);
+    }
+    return ok;
+}
+
+static bool trans_vfncvt_f_f_q(DisasContext *s, arg_rmr *a)
+{
+    return opfqv_narrow_check(s, a) &&
+           gen_fp8_cvt(s, a, gen_helper_vfncvt_f_f_q_b);
+}
+
+static bool trans_vfncvt_sat_f_f_q(DisasContext *s, arg_rmr *a)
+{
+    return opfqv_narrow_check(s, a) &&
+           gen_fp8_cvt(s, a, gen_helper_vfncvt_sat_f_f_q_b);
+}
 
 /*
  *** Vector Reduction Operations
@@ -3129,7 +3274,7 @@ static bool trans_##NAME(DisasContext *s, arg_r *a)                \
 {                                                                  \
     if (require_rvv(s) &&                                          \
         vext_check_isa_ill(s)) {                                   \
-        uint32_t data = 0;                                         \
+        uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel); \
         gen_helper_gvec_4_ptr *fn = gen_helper_##NAME;             \
                                                                    \
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);             \
@@ -3160,11 +3305,12 @@ static bool trans_vcpop_m(DisasContext *s, arg_rmr *a)
 {
     if (require_rvv(s) &&
         vext_check_isa_ill(s) &&
+        !s->is_compute_kernel &&
         s->vstart_eq_zero) {
         TCGv_ptr src2, mask;
         TCGv dst;
         TCGv_i32 desc;
-        uint32_t data = 0;
+        uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel);
         data = FIELD_DP32(data, VDATA, VM, a->vm);
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);
 
@@ -3189,11 +3335,12 @@ static bool trans_vfirst_m(DisasContext *s, arg_rmr *a)
 {
     if (require_rvv(s) &&
         vext_check_isa_ill(s) &&
+        !s->is_compute_kernel &&
         s->vstart_eq_zero) {
         TCGv_ptr src2, mask;
         TCGv dst;
         TCGv_i32 desc;
-        uint32_t data = 0;
+        uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel);
         data = FIELD_DP32(data, VDATA, VM, a->vm);
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);
 
@@ -3234,6 +3381,7 @@ static bool trans_##NAME(DisasContext *s, arg_rmr *a)              \
         data =                                                     \
             FIELD_DP32(data, VDATA, VTA_ALL_1S, s->cfg_vta_all_1s);\
         data = FIELD_DP32(data, VDATA, VMA, s->vma);               \
+        data = FIELD_DP32(data, VDATA, ALL_LANES, s->multi_lane);  \
         tcg_gen_gvec_3_ptr(vreg_ofs(s, a->rd),                     \
                            vreg_ofs(s, 0), vreg_ofs(s, a->rs2),    \
                            tcg_env, s->cfg_ptr->vlenb,             \
@@ -3270,6 +3418,7 @@ static bool trans_viota_m(DisasContext *s, arg_viota_m *a)
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);
         data = FIELD_DP32(data, VDATA, VTA, s->vta);
         data = FIELD_DP32(data, VDATA, VMA, s->vma);
+        data = FIELD_DP32(data, VDATA, ALL_LANES, s->multi_lane);
         static gen_helper_gvec_3_ptr * const fns[4] = {
             gen_helper_viota_m_b, gen_helper_viota_m_h,
             gen_helper_viota_m_w, gen_helper_viota_m_d,
@@ -3297,6 +3446,7 @@ static bool trans_vid_v(DisasContext *s, arg_vid_v *a)
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);
         data = FIELD_DP32(data, VDATA, VTA, s->vta);
         data = FIELD_DP32(data, VDATA, VMA, s->vma);
+        data = FIELD_DP32(data, VDATA, ALL_LANES, s->multi_lane);
         static gen_helper_gvec_2_ptr * const fns[4] = {
             gen_helper_vid_v_b, gen_helper_vid_v_h,
             gen_helper_vid_v_w, gen_helper_vid_v_d,
@@ -3442,11 +3592,24 @@ static void vec_element_storei(DisasContext *s, int vreg,
     store_element(val, tcg_env, endian_ofs(s, vreg, idx), s->sew);
 }
 
+/* Element 0 of vd in every lane (Spike vmv_s_x.h, vfmv_s_f.h). */
+static void vec_element_store_lanes(DisasContext *s, int vreg, TCGv_i64 val)
+{
+    TCGv_ptr dest = tcg_temp_new_ptr();
+    TCGv_i32 desc = tcg_constant_i32(simd_desc(s->cfg_ptr->vlenb,
+                                     s->cfg_ptr->vlenb,
+                                     FIELD_DP32(0, VDATA, ALL_LANES, 1)));
+
+    tcg_gen_addi_ptr(dest, tcg_env, vreg_ofs(s, vreg));
+    gen_helper_vmv_s_x(dest, val, tcg_env, desc);
+}
+
 /* vmv.x.s rd, vs2 # x[rd] = vs2[0] */
 static bool trans_vmv_x_s(DisasContext *s, arg_vmv_x_s *a)
 {
     if (require_rvv(s) &&
-        vext_check_isa_ill(s)) {
+        vext_check_isa_ill(s) &&
+        !s->is_compute_kernel) {
         TCGv_i64 t1;
         TCGv dest;
 
@@ -3486,7 +3649,11 @@ static bool trans_vmv_s_x(DisasContext *s, arg_vmv_s_x *a)
          */
         s1 = get_gpr(s, a->rs1, EXT_NONE);
         tcg_gen_ext_tl_i64(t1, s1);
-        vec_element_storei(s, a->rd, 0, t1);
+        if (s->multi_lane) {
+            vec_element_store_lanes(s, a->rd, t1);
+        } else {
+            vec_element_storei(s, a->rd, 0, t1);
+        }
         gen_set_label(over);
         tcg_gen_movi_tl(cpu_vstart, 0);
         finalize_rvv_inst(s);
@@ -3542,7 +3709,11 @@ static bool trans_vfmv_s_f(DisasContext *s, arg_vfmv_s_f *a)
         t1 = tcg_temp_new_i64();
         do_nanbox(s, t1, cpu_fpr[a->rs1]);
 
-        vec_element_storei(s, a->rd, 0, t1);
+        if (s->multi_lane) {
+            vec_element_store_lanes(s, a->rd, t1);
+        } else {
+            vec_element_storei(s, a->rd, 0, t1);
+        }
 
         gen_set_label(over);
         tcg_gen_movi_tl(cpu_vstart, 0);
@@ -3715,7 +3886,7 @@ static bool vcompress_vm_check(DisasContext *s, arg_r *a)
 static bool trans_vcompress_vm(DisasContext *s, arg_r *a)
 {
     if (vcompress_vm_check(s, a)) {
-        uint32_t data = 0;
+        uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel);
         static gen_helper_gvec_4_ptr * const fns[4] = {
             gen_helper_vcompress_vm_b, gen_helper_vcompress_vm_h,
             gen_helper_vcompress_vm_w, gen_helper_vcompress_vm_d,
@@ -3746,12 +3917,14 @@ static bool trans_##NAME(DisasContext *s, arg_##NAME * a)               \
         QEMU_IS_ALIGNED(a->rd, LEN) &&                                  \
         QEMU_IS_ALIGNED(a->rs2, LEN)) {                                 \
         uint32_t maxsz = s->cfg_ptr->vlenb * LEN;                       \
-        if (s->vstart_eq_zero) {                                        \
+        if (s->vstart_eq_zero && !s->multi_lane) {                      \
             tcg_gen_gvec_mov(s->sew, vreg_ofs(s, a->rd),                \
                              vreg_ofs(s, a->rs2), maxsz, maxsz);        \
         } else {                                                        \
             tcg_gen_gvec_2_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, a->rs2), \
-                               tcg_env, maxsz, maxsz, 0, gen_helper_vmvr_v); \
+                               tcg_env, maxsz, maxsz,            \
+                               FIELD_DP32(0, VDATA, ALL_LANES, s->multi_lane), \
+                               gen_helper_vmvr_v);               \
         }                                                               \
         finalize_rvv_inst(s);                                           \
         return true;                                                    \
@@ -3781,7 +3954,7 @@ static bool int_ext_check(DisasContext *s, arg_rmr *a, uint8_t div)
 
 static bool int_ext_op(DisasContext *s, arg_rmr *a, uint8_t seq)
 {
-    uint32_t data = 0;
+    uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel);
     gen_helper_gvec_3_ptr *fn;
 
     static gen_helper_gvec_3_ptr * const fns[6][4] = {

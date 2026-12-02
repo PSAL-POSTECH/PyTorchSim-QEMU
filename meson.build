@@ -3769,6 +3769,7 @@ target_modules = {}
 plugin_modules = []
 hw_arch = {}
 target_arch = {}
+target_arch_flags = {}
 target_system_arch = {}
 target_user_arch = {}
 hw_common_arch = {}
@@ -4408,6 +4409,18 @@ foreach target : target_dirs
   foreach dep : arch_deps
     lib_deps += dep.partial_dependency(compile_args: true, includes: true)
   endforeach
+
+  if target_base_arch in target_arch_flags
+    flagged = target_arch_flags[target_base_arch]
+    flagged_src = flagged['ss'].apply(config_target, strict: false)
+    flagged_lib = static_library('qemu-' + target + '-flagged',
+                 sources: [config_target_h[target]] + flagged_src.sources() + genh,
+                 dependencies: lib_deps,
+                 include_directories: target_inc,
+                 c_args: c_args + flagged['args'],
+                 build_by_default: false)
+    objects += flagged_lib.extract_all_objects(recursive: false)
+  endif
 
   lib = static_library('qemu-' + target,
                  sources: arch_srcs + genh,

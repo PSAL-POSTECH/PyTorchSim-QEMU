@@ -64,13 +64,26 @@ static bool trans_fcvt_s_bf16(DisasContext *ctx, arg_fcvt_s_bf16 *a)
     return true;
 }
 
+/* Zvfp8/Zvfofp8min: bf16 <-> fp8 at SEW=8, the Zvfbfmin forms at SEW=16. */
+static bool trans_vfncvtbf16_sat_f_f_w(DisasContext *ctx,
+                                       arg_vfncvtbf16_sat_f_f_w *a)
+{
+    REQUIRE_FPU;
+    return opfv_narrow_check(ctx, a) && require_fp8(ctx) &&
+           gen_fp8_cvt(ctx, a, gen_helper_vfncvtbf16_sat_f_f_w_b);
+}
+
 static bool trans_vfncvtbf16_f_f_w(DisasContext *ctx, arg_vfncvtbf16_f_f_w *a)
 {
     REQUIRE_FPU;
+    if (ctx->sew == MO_8) {
+        return opfv_narrow_check(ctx, a) && require_fp8(ctx) &&
+               gen_fp8_cvt(ctx, a, gen_helper_vfncvtbf16_f_f_w_b);
+    }
     REQUIRE_ZVFBFMIN(ctx);
 
     if (opfv_narrow_check(ctx, a) && (ctx->sew == MO_16)) {
-        uint32_t data = 0;
+        uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, ctx->is_compute_kernel);
 
         gen_set_rm_chkfrm(ctx, RISCV_FRM_DYN);
 
@@ -92,10 +105,14 @@ static bool trans_vfncvtbf16_f_f_w(DisasContext *ctx, arg_vfncvtbf16_f_f_w *a)
 static bool trans_vfwcvtbf16_f_f_v(DisasContext *ctx, arg_vfwcvtbf16_f_f_v *a)
 {
     REQUIRE_FPU;
+    if (ctx->sew == MO_8) {
+        return opfv_widen_check(ctx, a) && require_fp8(ctx) &&
+               gen_fp8_cvt(ctx, a, gen_helper_vfwcvtbf16_f_f_v_b);
+    }
     REQUIRE_ZVFBFMIN(ctx);
 
     if (opfv_widen_check(ctx, a) && (ctx->sew == MO_16)) {
-        uint32_t data = 0;
+        uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, ctx->is_compute_kernel);
 
         gen_set_rm_chkfrm(ctx, RISCV_FRM_DYN);
 
@@ -124,7 +141,7 @@ static bool trans_vfwmaccbf16_vv(DisasContext *ctx, arg_vfwmaccbf16_vv *a)
         vext_check_dss(ctx, a->rd, a->rs1, a->rs2, a->vm) &&
         vext_check_input_eew(ctx, a->rd, sew + 1, a->rs1, sew, a->vm) &&
         vext_check_input_eew(ctx, a->rd, sew + 1, a->rs2, sew, a->vm)) {
-        uint32_t data = 0;
+        uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, ctx->is_compute_kernel);
 
         gen_set_rm_chkfrm(ctx, RISCV_FRM_DYN);
 
@@ -153,7 +170,7 @@ static bool trans_vfwmaccbf16_vf(DisasContext *ctx, arg_vfwmaccbf16_vf *a)
     if (require_rvv(ctx) && (ctx->sew == MO_16) && vext_check_isa_ill(ctx) &&
         vext_check_ds(ctx, a->rd, a->rs2, a->vm) &&
         vext_check_input_eew(ctx, a->rd, sew + 1, a->rs2, sew, a->vm)) {
-        uint32_t data = 0;
+        uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, ctx->is_compute_kernel);
 
         gen_set_rm(ctx, RISCV_FRM_DYN);
         data = FIELD_DP32(data, VDATA, VM, a->vm);

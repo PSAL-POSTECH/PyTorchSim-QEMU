@@ -29,6 +29,8 @@
 #include "semihosting/semihost.h"
 
 #include "internals.h"
+#include "pytorchsim_hardfloat.h"
+#include "pytorchsim_coprocessor.h"
 
 #define HELPER_H "helper.h"
 #include "exec/helper-info.c.inc"
@@ -38,6 +40,7 @@
 
 /* global register indices */
 static TCGv cpu_gpr[32], cpu_gprh[32], cpu_pc, cpu_vl, cpu_vstart;
+static TCGv cpu_vtype;
 static TCGv_i64 cpu_fpr[32]; /* assume F and D extensions */
 static TCGv load_res;
 static TCGv load_val;
@@ -52,6 +55,19 @@ typedef enum {
     EXT_SIGN,
     EXT_ZERO,
 } DisasExtend;
+
+#define RISCV_TR_STATE(X) \
+    X(RISCVExtStatus, mstatus_fs) X(RISCVExtStatus, mstatus_vs) \
+    X(uint32_t, mem_idx) X(uint32_t, priv) X(int, frm) X(bool, frm_valid) \
+    X(bool, vill) X(target_ulong, vtype) X(int8_t, lmul) X(uint8_t, sew) \
+    X(uint8_t, vta) X(uint8_t, vma) X(bool, vstart_eq_zero) \
+    X(bool, vl_eq_vlmax) X(bool, vl_runtime) X(bool, fcfi_lp_expected)
+
+typedef struct DisasState {
+#define X(type, name) type name;
+    RISCV_TR_STATE(X)
+#undef X
+} DisasState;
 
 typedef struct DisasContext {
     DisasContextBase base;
@@ -81,6 +97,7 @@ typedef struct DisasContext {
     const RISCVCPUConfig *cfg_ptr;
     /* vector extension */
     bool vill;
+    target_ulong vtype;
     /*
      * Encode LMUL to lmul as follows:
      *     LMUL    vlmul    lmul
@@ -100,6 +117,11 @@ typedef struct DisasContext {
     bool cfg_vta_all_1s;
     bool vstart_eq_zero;
     bool vl_eq_vlmax;
+    bool vl_runtime;
+    bool is_compute_kernel;
+    bool multi_lane;
+    bool fp_hard;
+    bool is_frm_rne;
     CPUState *cs;
     TCGv zero;
     /* actual address width */
@@ -118,7 +140,22 @@ typedef struct DisasContext {
     bool fcfi_lp_expected;
     /* zicfiss extension, if shadow stack was enabled during TB gen */
     bool bcfi_enabled;
+    bool tb_state_kept;
+    uint8_t goto_tb_used;
+    TCGLabel *fwd_label;
+    target_ulong fwd_dest;
+    bool fwd_tb_state_kept;
+    target_ulong fwd_pc_save;
+    DisasState fwd_state;
 } DisasContext;
+
+static void riscv_tr_state_save(DisasContext *ctx, DisasState *st)
+{
+    memset(st, 0, sizeof(*st));
+#define X(type, name) st->name = ctx->name;
+    RISCV_TR_STATE(X)
+#undef X
+}
 
 static inline bool has_ext(DisasContext *ctx, uint32_t ext)
 {
@@ -272,7 +309,15 @@ static void lookup_and_goto_ptr(DisasContext *ctx)
         gen_helper_itrigger_match(tcg_env);
     }
 #endif
-    tcg_gen_lookup_and_goto_ptr();
+    if (ctx->tb_state_kept && !ctx->fcfi_enabled && !ctx->bcfi_enabled &&
+        !ctx->vl_runtime && !ctx->is_compute_kernel) {
+        TCGv_i64 pc = tcg_temp_new_i64();
+
+        tcg_gen_extu_tl_i64(pc, cpu_pc);
+        translator_lookup_and_goto_ptr(&ctx->base, ctx->cs, pc);
+    } else {
+        tcg_gen_lookup_and_goto_ptr();
+    }
 }
 
 static void exit_tb(DisasContext *ctx)
@@ -285,15 +330,28 @@ static void exit_tb(DisasContext *ctx)
     tcg_gen_exit_tb(NULL, 0);
 }
 
+/* Whether a direct jump to dest may be chained (goto_tb) in later runs too. */
+static bool tb_may_chain(DisasContext *ctx, target_ulong dest)
+{
+    if (!translator_use_goto_tb(&ctx->base, dest) || ctx->itrigger) {
+        return false;
+    }
+    if (ctx->is_compute_kernel) {
+        return pytorchsim_is_compute_kernel_pc(&cpu_env(ctx->cs)->pytorchsim,
+                                               dest);
+    }
+    return !ctx->vl_runtime;
+}
+
 static void gen_goto_tb(DisasContext *ctx, int n, target_long diff)
 {
     target_ulong dest = ctx->base.pc_next + diff;
 
-     /*
-      * Under itrigger, instruction executes one by one like singlestep,
-      * direct block chain benefits will be small.
-      */
-    if (translator_use_goto_tb(&ctx->base, dest) && !ctx->itrigger) {
+    /*
+     * Under itrigger, instruction executes one by one like singlestep,
+     * direct block chain benefits will be small.
+     */
+    if (tb_may_chain(ctx, dest)) {
         /*
          * For pcrel, the pc must always be up-to-date on entry to
          * the linked TB, so that it can use simple additions for all
@@ -302,6 +360,7 @@ static void gen_goto_tb(DisasContext *ctx, int n, target_long diff)
          * update to pc to the unlinked path.  A long chain of links
          * can thus avoid many updates to the PC.
          */
+        ctx->goto_tb_used |= 1 << n;
         if (tb_cflags(ctx->base.tb) & CF_PCREL) {
             gen_update_pc(ctx, diff);
             tcg_gen_goto_tb(n);
@@ -314,6 +373,19 @@ static void gen_goto_tb(DisasContext *ctx, int n, target_long diff)
         gen_update_pc(ctx, diff);
         lookup_and_goto_ptr(ctx);
     }
+}
+
+/* gen_goto_tb on a slot this TB has not used, else through the jump cache. */
+static void gen_goto_tb_free(DisasContext *ctx, target_long diff)
+{
+    for (int n = 0; n <= TB_EXIT_IDXMAX; n++) {
+        if (!(ctx->goto_tb_used & (1 << n))) {
+            gen_goto_tb(ctx, n, diff);
+            return;
+        }
+    }
+    gen_update_pc(ctx, diff);
+    lookup_and_goto_ptr(ctx);
 }
 
 /*
@@ -727,6 +799,7 @@ static void finalize_rvv_inst(DisasContext *ctx)
 {
     mark_vs_dirty(ctx);
     ctx->vstart_eq_zero = true;
+    ctx->tb_state_kept = false;
 }
 
 static void gen_set_rm(DisasContext *ctx, int rm)
@@ -744,6 +817,14 @@ static void gen_set_rm(DisasContext *ctx, int rm)
     /* The helper may raise ILLEGAL_INSN -- record binv for unwind. */
     decode_save_opc(ctx, 0);
     gen_helper_set_rounding_mode(tcg_env, tcg_constant_i32(rm));
+}
+
+/* Whether a scalar F/D insn with rounding mode rm runs on the host FPU. */
+static bool fp_can_use_hard(DisasContext *ctx, int rm, bool rtz_ok)
+{
+    return FP_HARD && ctx->fp_hard && !ctx->cfg_ptr->ext_zfinx &&
+           (rm == RISCV_FRM_RNE || (rm == RISCV_FRM_DYN && ctx->is_frm_rne) ||
+            (rtz_ok && rm == RISCV_FRM_RTZ));
 }
 
 static void gen_set_rm_chkfrm(DisasContext *ctx, int rm)
@@ -1209,13 +1290,63 @@ static uint32_t opcode_at(DisasContextBase *dcbase, target_ulong pc)
 /* The specification allows for longer insns, but not supported by qemu. */
 #define MAX_INSN_LEN  4
 
+/* Whether a custom-1/custom-2 insn is owned by the Coprocessor model. */
+static bool has_pytorchsim_model_p(const RISCVCPUConfig *cfg)
+{
+    return pytorchsim_is_coprocessor_enabled();
+}
+
+static bool decode_pytorchsim(DisasContext *ctx, uint32_t insn)
+{
+    const uint32_t opcode = insn & 0x7f;
+
+    if ((opcode != 0x2b && opcode != 0x5b) ||
+        !pytorchsim_is_coprocessor_instruction(insn)) {
+        return false;
+    }
+    if (opcode == 0x5b) {
+        if (ctx->mstatus_vs == EXT_STATUS_DISABLED || ctx->vill) {
+            return false;
+        }
+        if (extract32(insn, 12, 3) == 5 &&
+            ctx->mstatus_fs == EXT_STATUS_DISABLED) {
+            return false;
+        }
+        mark_vs_dirty(ctx);
+    }
+    decode_save_opc(ctx, 0);
+    gen_helper_pytorchsim_coprocessor(tcg_env, tcg_constant_i32(insn));
+    ctx->vstart_eq_zero = true;
+    ctx->tb_state_kept = false;
+    return true;
+}
+
 const RISCVDecoder decoder_table[] = {
+    { has_pytorchsim_model_p, decode_pytorchsim },
     { always_true_p, decode_insn32 },
     { has_xthead_p, decode_xthead},
     { has_XVentanaCondOps_p, decode_XVentanaCodeOps},
 };
 
 const size_t decoder_table_size = ARRAY_SIZE(decoder_table);
+
+/* Whether an insn leaves the CPU state the TB flags derive from unchanged. */
+static bool insn_keeps_tb_state(uint32_t opcode, int len)
+{
+    if (len == 2) {
+        return true;
+    }
+    switch (opcode & 0x7f) {
+    case 0x03: case 0x0f: case 0x13: case 0x17: case 0x1b: case 0x23:
+    case 0x2f: case 0x33: case 0x37: case 0x3b: case 0x43: case 0x47:
+    case 0x4b: case 0x4f: case 0x53: case 0x63: case 0x67: case 0x6f:
+        return true;
+    case 0x07: case 0x27:
+        return extract32(opcode, 12, 3) >= 1 && extract32(opcode, 12, 3) <= 4;
+    default:
+        return false;
+    }
+}
 
 static void decode_opc(CPURISCVState *env, DisasContext *ctx)
 {
@@ -1243,6 +1374,9 @@ static void decode_opc(CPURISCVState *env, DisasContext *ctx)
     ctx->ol = ctx->xl;
 
     ctx->cur_insn_len = insn_len((uint16_t)opcode);
+    if (!insn_keeps_tb_state(opcode, ctx->cur_insn_len)) {
+        ctx->tb_state_kept = false;
+    }
     /* Check for compressed insn */
     if (ctx->cur_insn_len == 2) {
         ctx->opcode = (uint16_t)opcode;
@@ -1291,8 +1425,18 @@ static void riscv_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     ctx->virt_enabled = FIELD_EX32(tb_flags, TB_FLAGS, VIRT_ENABLED);
     ctx->misa_ext = env->misa_ext;
     ctx->frm = -1;  /* unknown rounding mode */
+    ctx->frm_valid = false;
+    ctx->vl_runtime = false;
     ctx->cfg_ptr = &(cpu->cfg);
     ctx->vill = FIELD_EX32(tb_flags, TB_FLAGS, VILL);
+    ctx->vtype = FIELD_DP64(0, VTYPE, VLMUL,
+                            FIELD_EX32(tb_flags, TB_FLAGS, LMUL));
+    ctx->vtype = FIELD_DP64(ctx->vtype, VTYPE, VSEW,
+                            FIELD_EX32(tb_flags, TB_FLAGS, SEW));
+    ctx->vtype = FIELD_DP64(ctx->vtype, VTYPE, VTA,
+                            FIELD_EX32(tb_flags, TB_FLAGS, VTA));
+    ctx->vtype = FIELD_DP64(ctx->vtype, VTYPE, VMA,
+                            FIELD_EX32(tb_flags, TB_FLAGS, VMA));
     ctx->sew = FIELD_EX32(tb_flags, TB_FLAGS, SEW);
     ctx->lmul = sextract32(FIELD_EX32(tb_flags, TB_FLAGS, LMUL), 0, 3);
     ctx->vta = FIELD_EX32(tb_flags, TB_FLAGS, VTA) && cpu->cfg.rvv_ta_all_1s;
@@ -1300,6 +1444,15 @@ static void riscv_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     ctx->cfg_vta_all_1s = cpu->cfg.rvv_ta_all_1s;
     ctx->vstart_eq_zero = FIELD_EX32(tb_flags, TB_FLAGS, VSTART_EQ_ZERO);
     ctx->vl_eq_vlmax = FIELD_EX32(tb_flags, TB_FLAGS, VL_EQ_VLMAX);
+    ctx->base.goto_tb_any_page = true;
+    ctx->is_compute_kernel =
+        pytorchsim_is_compute_kernel_pc(&env->pytorchsim, ctx->base.pc_first);
+    ctx->multi_lane = env->pytorchsim.lanes > 1;
+    ctx->fp_hard = ctx->is_compute_kernel && env->pytorchsim.fp_hard;
+    ctx->is_frm_rne = ctx->base.tb->cs_base == RISCV_FRM_RNE;
+    if (ctx->is_compute_kernel) {
+        ctx->vl_eq_vlmax = false;
+    }
     ctx->misa_mxl_max = mcc->def->misa_mxl_max;
     ctx->xl = FIELD_EX32(tb_flags, TB_FLAGS, XL);
     ctx->address_xl = FIELD_EX32(tb_flags, TB_FLAGS, AXL);
@@ -1320,6 +1473,9 @@ static void riscv_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     ctx->zero = tcg_constant_tl(0);
     ctx->virt_inst_excp = false;
     ctx->decoders = cpu->decoders;
+    ctx->tb_state_kept = true;
+    ctx->goto_tb_used = 0;
+    ctx->fwd_label = NULL;
 }
 
 static void riscv_tr_tb_start(DisasContextBase *db, CPUState *cpu)
@@ -1347,6 +1503,20 @@ static void riscv_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
     decode_opc(env, ctx);
     ctx->base.pc_next += ctx->cur_insn_len;
 
+    if (ctx->fwd_label && ctx->base.is_jmp == DISAS_NEXT &&
+        ctx->base.pc_next == ctx->fwd_dest) {
+        DisasState st;
+
+        riscv_tr_state_save(ctx, &st);
+        if (memcmp(&st, &ctx->fwd_state, sizeof(st)) == 0) {
+            gen_set_label(ctx->fwd_label);
+            ctx->fwd_label = NULL;
+            ctx->tb_state_kept &= ctx->fwd_tb_state_kept;
+        } else {
+            ctx->base.is_jmp = DISAS_TOO_MANY;
+        }
+    }
+
     /*
      * If 'fcfi_lp_expected' is still true after processing the instruction,
      * then we did not see an 'lpad' instruction, and must raise an exception.
@@ -1363,6 +1533,12 @@ static void riscv_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
                       tcg_constant_i32(RISCV_EXCP_SW_CHECK));
         tcg_ctx->emit_before_op = NULL;
         ctx->base.is_jmp = DISAS_NORETURN;
+    }
+
+    if (ctx->base.is_jmp == DISAS_NEXT &&
+        pytorchsim_is_compute_kernel_pc(&env->pytorchsim, ctx->base.pc_next) !=
+        ctx->is_compute_kernel) {
+        ctx->base.is_jmp = DISAS_TOO_MANY;
     }
 
     /* Only the first insn within a TB is allowed to cross a page boundary. */
@@ -1397,6 +1573,15 @@ static void riscv_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
         break;
     default:
         g_assert_not_reached();
+    }
+
+    if (ctx->fwd_label) {
+        gen_set_label(ctx->fwd_label);
+        ctx->fwd_label = NULL;
+        ctx->tb_state_kept = ctx->fwd_tb_state_kept;
+        ctx->pc_save = ctx->fwd_pc_save;
+        ctx->vl_runtime = ctx->fwd_state.vl_runtime;
+        gen_goto_tb_free(ctx, ctx->fwd_dest - ctx->base.pc_next);
     }
 }
 
@@ -1444,6 +1629,8 @@ void riscv_translate_init(void)
     cpu_vl = tcg_global_mem_new(tcg_env, offsetof(CPURISCVState, vl), "vl");
     cpu_vstart = tcg_global_mem_new(tcg_env, offsetof(CPURISCVState, vstart),
                             "vstart");
+    cpu_vtype = tcg_global_mem_new(tcg_env, offsetof(CPURISCVState, vtype),
+                                   "vtype");
     load_res = tcg_global_mem_new(tcg_env, offsetof(CPURISCVState, load_res),
                              "load_res");
     load_val = tcg_global_mem_new(tcg_env, offsetof(CPURISCVState, load_val),

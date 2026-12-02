@@ -50,6 +50,17 @@ void riscv_cpu_set_fflags(CPURISCVState *env, target_ulong hard)
     set_float_exception_flags(soft, &env->fp_status);
 }
 
+/*
+ * fflags are not modelled in the compute-kernel range: reading or writing
+ * them stops.
+ */
+void helper_pytorchsim_stop_on_fflags(CPURISCVState *env, target_ulong pc)
+{
+    fprintf(stderr, "pytorchsim: fflags are not modelled on the host-SIMD FP "
+            "path (insn at 0x" TARGET_FMT_lx ")\n", pc);
+    exit(PYTORCHSIM_EXIT_FFLAGS);
+}
+
 void helper_set_rounding_mode(CPURISCVState *env, uint32_t rm)
 {
     int softrm;
