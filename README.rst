@@ -1,6 +1,67 @@
-===========
+===============
+PyTorchSim QEMU
+===============
+
+The functional simulator of PyTorchSim, built on QEMU linux-user
+(``riscv64-linux-user``, QEMU v10.1.0). It runs the RISC-V ELF of a kernel
+compiled by the `PyTorchSim Triton Backend
+<https://github.com/PSAL-POSTECH/PyTorchSim-Triton-Backend>`_ (PTB).
+
+.. figure:: docs/pytorchsim/overview.svg
+   :width: 640
+   :alt: QEMU linux-user with the PyTorchSim additions
+
+   Figure. PyTorchSim-QEMU Structure.
+
+Features
+========
+
+- **Fast simulation by dynamic binary translation.**
+  Kernels run as host code (including floating point and vector
+  operations). This is faster than Spike, the functional simulator of the
+  prior PyTorchSim.
+- **PTB-compiled code as input.** Runs the accelerator kernels
+  compiled by PTB.
+- **No changes for new hardware units and custom instructions.**
+  Simulates the hardware given by the machine description and the custom
+  (VCIX) instructions given by the Coprocessor model, without modifying
+  this simulator.
+- **bf16 and fp8 support.** Vector bf16 and fp8 (E4M3, E5M2) conversions.
+
+Building
+========
+
+::
+
+    mkdir build && cd build
+    ../configure --target-list=riscv64-linux-user \
+        --disable-system --disable-tools --disable-docs
+    ninja qemu-riscv64
+
+`Coprocessor <https://github.com/PSAL-POSTECH/Coprocessor>`_ builds it
+with ``setup.sh qemu``. Hardfloat requires GCC on a little-endian host.
+
+Usage
+=====
+
+::
+
+    qemu-riscv64 <kernel.elf> [args]
+
+``PYTORCHSIM_MACHINE_CONFIG``
+    Machine description. Without it, the simulator is upstream QEMU.
+``PYTORCHSIM_EXTLIB``
+    Coprocessor model library.
+``PYTORCHSIM_BASE_PATH``
+    Base path for the model (default: the current directory).
+``PYTORCHSIM_FP_HARD``
+    ``1`` (default) hardfloat, ``0`` softfloat with exception flags.
+
+Upstream QEMU
+=============
+
 QEMU README
-===========
+-----------
 
 QEMU is a generic and open source machine & userspace emulator and
 virtualizer.
@@ -32,7 +93,7 @@ version 2. For full licensing details, consult the LICENSE file.
 
 
 Documentation
-=============
+~~~~~~~~~~~~~
 
 Documentation can be found hosted online at
 `<https://www.qemu.org/documentation/>`_. The documentation for the
@@ -43,7 +104,7 @@ folder in the source tree, and is built by `Sphinx
 
 
 Building
-========
+~~~~~~~~
 
 QEMU is multi-platform software intended to be buildable on all modern
 Linux platforms, OS-X, Win32 (via the Mingw64 toolchain) and a variety
@@ -65,7 +126,7 @@ Additional information can also be found online via the QEMU website:
 
 
 Submitting patches
-==================
+~~~~~~~~~~~~~~~~~~
 
 The QEMU source code is maintained under the GIT version control system.
 
@@ -129,7 +190,7 @@ Your patch series will be sent with 'v2' tag in the subject and the git tip
 will be tagged as my-feature-v2.
 
 Bug reporting
-=============
+~~~~~~~~~~~~~
 
 The QEMU project uses GitLab issues to track bugs. Bugs
 found when running code built from QEMU git or upstream released sources
@@ -148,7 +209,7 @@ For additional information on bug reporting consult:
 
 
 ChangeLog
-=========
+~~~~~~~~~
 
 For version history and release notes, please visit
 `<https://wiki.qemu.org/ChangeLog/>`_ or look at the git history for
@@ -156,7 +217,7 @@ more detailed information.
 
 
 Contact
-=======
+~~~~~~~
 
 The QEMU community can be contacted in a number of ways, with the two
 main methods being email and IRC:
