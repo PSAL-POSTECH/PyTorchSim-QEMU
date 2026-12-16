@@ -6,7 +6,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-struct vcix_model;
+struct cp_descriptor;
 
 typedef struct PyTorchSimState {
     uint32_t lanes;
@@ -18,7 +18,7 @@ typedef struct PyTorchSimState {
     uint64_t spad_lane_step;
     uint8_t *lane_vreg;
     uint64_t lane_stride;
-    const struct vcix_model *model;
+    const struct cp_descriptor *descriptor;
     void *instance;
     const char *model_path;
     const char *base_path;

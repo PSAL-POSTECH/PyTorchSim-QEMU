@@ -36,7 +36,7 @@ report_model_error(const char *fmt, ...)
     exit(1);
 }
 
-static const vcix_model *loaded_model;
+static const cp_descriptor *loaded_descriptor;
 
 bool pytorchsim_is_coprocessor_enabled(void)
 {
@@ -44,39 +44,39 @@ bool pytorchsim_is_coprocessor_enabled(void)
     return s && *s;
 }
 
-/* Spike:33 load_model(): the same checks on the table, in the same order. */
-static const vcix_model *load_model_library(const char *path)
+/* Spike:33 load_model(): the same checks on the descriptor, in the same order. */
+static const cp_descriptor *load_descriptor_library(const char *path)
 {
     void *lib_handle = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
     if (!lib_handle) {
         report_model_error("cannot load %s: %s", path, dlerror());
     }
-    void *symbol = dlsym(lib_handle, "coprocessor_model");
+    void *symbol = dlsym(lib_handle, "cp_get_descriptor");
     if (!symbol) {
-        report_model_error("%s does not export coprocessor_model()", path);
+        report_model_error("%s does not export cp_get_descriptor()", path);
     }
     const char *lib = path;
-    const vcix_model *m = ((const vcix_model *(*)(void))symbol)();
+    const cp_descriptor *m = ((const cp_descriptor *(*)(void))symbol)();
     if (!m) {
-        report_model_error("%s: coprocessor_model() returned no table", lib);
+        report_model_error("%s: cp_get_descriptor() returned no descriptor", lib);
     }
-    if (m->abi_version != COPROCESSOR_ABI_VERSION) {
+    if (m->abi_version != CP_ABI_VERSION) {
         report_model_error("%s has ABI %u, QEMU has %u", lib, m->abi_version,
-               COPROCESSOR_ABI_VERSION);
+               CP_ABI_VERSION);
     }
     if (!m->name) {
-        report_model_error("%s: the table has no name", lib);
+        report_model_error("%s: the descriptor has no name", lib);
     }
     if (!m->create || !m->destroy || !m->execute) {
         report_model_error("%s: %s: create, destroy or execute is NULL", lib,
                            m->name);
     }
     if (m->num_encodings && !m->encodings) {
-        report_model_error("%s: %s: the table counts %zu encodings and has "
+        report_model_error("%s: %s: the descriptor counts %zu encodings and has "
                            "none", lib, m->name, m->num_encodings);
     }
     for (size_t i = 0; i < m->num_encodings; i++) {
-        const vcix_encoding *e = &m->encodings[i];
+        const cp_encoding *e = &m->encodings[i];
         if (!e->name) {
             report_model_error("%s: %s: encoding %zu has no name", lib,
                                m->name, i);
@@ -116,86 +116,86 @@ void pytorchsim_initialize_coprocessor(CPURISCVState *env)
     if (!t->model_path || !*t->model_path) {
         return;
     }
-    loaded_model = t->model = load_model_library(t->model_path);
+    loaded_descriptor = t->descriptor = load_descriptor_library(t->model_path);
     setvbuf(stdout, NULL, _IOLBF, 0);
 
     ConfigLookup lookup = { pytorchsim_parse_machine_config(), t->base_path };
-    vcix_config config = { &lookup, lookup_config_value };
+    cp_params params = { &lookup, lookup_config_value };
     char error[256] = "";
-    t->instance = loaded_model->create(&config, error, sizeof(error));
+    t->instance = loaded_descriptor->create(&params, error, sizeof(error));
     if (!t->instance) {
-        report_model_error("%s: %s", loaded_model->name, error);
+        report_model_error("%s: %s", loaded_descriptor->name, error);
     }
 }
 
 bool pytorchsim_is_coprocessor_instruction(uint32_t insn)
 {
-    return loaded_model && vcix_owner(loaded_model, insn);
+    return loaded_descriptor && cp_decode(loaded_descriptor, insn);
 }
 
-typedef struct CopHost {
+typedef struct CopContext {
     CPURISCVState *env;
     uintptr_t ra;
     vaddr rd_lo, rd_hi, wr_lo, wr_hi;
-} CopHost;
+} CopContext;
 
 /* A register a model asks for that does not exist is the model's bug. */
 static void validate_register_index(const char *what, uint32_t index,
                                     uint32_t count)
 {
     if (index >= count) {
-        report_model_error("%s: asked for %s %u of %u", loaded_model->name,
+        report_model_error("%s: asked for %s %u of %u", loaded_descriptor->name,
                            what, index, count);
     }
 }
 
-static uint32_t host_lanes(void *c)
+static uint32_t host_num_lanes(void *c)
 {
-    return ((CopHost *)c)->env->pytorchsim.lanes;
+    return ((CopContext *)c)->env->pytorchsim.lanes;
 }
 
 static uint32_t host_vlen_bits(void *c)
 {
-    return ((CopHost *)c)->env->pytorchsim.vlenb * 8;
+    return ((CopContext *)c)->env->pytorchsim.vlenb * 8;
 }
 
 static void *host_vreg(void *c, uint32_t lane, uint32_t reg, int will_write)
 {
-    CPURISCVState *env = ((CopHost *)c)->env;
+    CPURISCVState *env = ((CopContext *)c)->env;
     validate_register_index("lane", lane, env->pytorchsim.lanes);
     validate_register_index("vector register", reg, 32);
     return vext_lane_ptr(env, (uint8_t *)env->vreg +
                               (size_t)reg * env->pytorchsim.vlenb, lane);
 }
 
-static uint64_t host_xreg_read(void *c, uint32_t reg)
+static uint64_t host_read_xreg(void *c, uint32_t reg)
 {
     validate_register_index("x register", reg, 32);
-    return ((CopHost *)c)->env->gpr[reg];
+    return ((CopContext *)c)->env->gpr[reg];
 }
 
-static void host_xreg_write(void *c, uint32_t reg, uint64_t value)
+static void host_write_xreg(void *c, uint32_t reg, uint64_t value)
 {
     validate_register_index("x register", reg, 32);
     if (reg) {
-        ((CopHost *)c)->env->gpr[reg] = value;
+        ((CopContext *)c)->env->gpr[reg] = value;
     }
 }
 
-static uint64_t host_freg_bits(void *c, uint32_t reg)
+static uint64_t host_read_freg(void *c, uint32_t reg)
 {
     validate_register_index("f register", reg, 32);
-    return ((CopHost *)c)->env->fpr[reg];
+    return ((CopContext *)c)->env->fpr[reg];
 }
 
 /* A CSR as the hart holds it; a missing one ends the run. */
-static uint64_t host_csr_read(void *c, uint32_t csr)
+static uint64_t host_read_csr(void *c, uint32_t csr)
 {
-    CPURISCVState *env = ((CopHost *)c)->env;
+    CPURISCVState *env = ((CopContext *)c)->env;
     target_ulong v = 0;
     if (csr > 0xfff || riscv_csrr(env, csr, &v) != RISCV_EXCP_NONE) {
         report_model_error("%s: asked for CSR 0x%x, which this hart does not "
-                           "have", loaded_model->name, csr);
+                           "have", loaded_descriptor->name, csr);
     }
     return v;
 }
@@ -235,9 +235,9 @@ static bool probe_host_pages(vaddr addr, size_t bytes, int flags,
 #endif
 
 /* Guest memory as the hart sees it; unmapped bytes fault as a guest access. */
-static void host_mem_read(void *c, uint64_t addr, void *dst, size_t bytes)
+static void host_read_mem(void *c, uint64_t addr, void *dst, size_t bytes)
 {
-    CopHost *h = c;
+    CopContext *h = c;
     if (!bytes) {
         return;
     }
@@ -252,10 +252,10 @@ static void host_mem_read(void *c, uint64_t addr, void *dst, size_t bytes)
     }
 }
 
-static void host_mem_write(void *c, uint64_t addr, const void *src,
+static void host_write_mem(void *c, uint64_t addr, const void *src,
                            size_t bytes)
 {
-    CopHost *h = c;
+    CopContext *h = c;
     if (!bytes) {
         return;
     }
@@ -270,23 +270,25 @@ static void host_mem_write(void *c, uint64_t addr, const void *src,
     }
 }
 
-/* Spike:150 dispatch(): hand the instruction to the model, then vstart = 0. */
+/* Spike:150 dispatch(): hand the instruction to the model, then vstart = 0.
+   reexecute is 0: under linux-user a faulting access leaves by siglongjmp
+   and the instruction does not run again. */
 void helper_pytorchsim_coprocessor(CPURISCVState *env, uint32_t bits)
 {
-    CopHost h = { env, GETPC(), 0, 0, 0, 0 };
-    vcix_host host = {
-        &h, host_lanes, host_vlen_bits, host_vreg, host_xreg_read,
-        host_xreg_write, host_freg_bits, host_csr_read, host_mem_read,
-        host_mem_write,
+    CopContext h = { env, GETPC(), 0, 0, 0, 0 };
+    cp_exec_context context = {
+        &h, 0, host_num_lanes, host_vlen_bits, host_vreg, host_read_xreg,
+        host_write_xreg, host_read_freg, host_read_csr, host_read_mem,
+        host_write_mem,
     };
     int vlmul = env->vtype & 0x7;
-    vcix_insn decoded = {
+    cp_insn decoded = {
         bits, (uint32_t)env->vl,
         8u << FIELD_EX64(env->vtype, VTYPE, VSEW),
         vlmul >= 4 ? vlmul - 8 : vlmul,
     };
 
-    loaded_model->execute(env->pytorchsim.instance, &host, &decoded);
+    loaded_descriptor->execute(env->pytorchsim.instance, &context, &decoded);
 
     env->vstart = 0;
 }
