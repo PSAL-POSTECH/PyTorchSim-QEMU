@@ -855,7 +855,7 @@ static inline bool vext_vtype_ill(const RISCVCPUConfig *cfg, uint64_t s2,
     uint64_t vlmul = FIELD_EX64(s2, VTYPE, VLMUL);
     uint16_t sew = 8 << FIELD_EX64(s2, VTYPE, VSEW);
     uint8_t ediv = FIELD_EX64(s2, VTYPE, VEDIV);
-    bool altfmt_bad = (ediv & 1) && !(cfg->ext_zvfp8 && sew == 8);
+    bool altfmt_bad = (ediv & 1) && !(cfg->ext_zvfofp8min && sew == 8);
     uint64_t reserved = s2 & MAKE_64BIT_MASK(R_VTYPE_RESERVED_SHIFT,
                                              xlen - 1 - R_VTYPE_RESERVED_SHIFT);
     uint16_t vlen = cfg->vlenb << 3;

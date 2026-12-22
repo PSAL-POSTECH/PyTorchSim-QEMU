@@ -64,7 +64,7 @@ static bool trans_fcvt_s_bf16(DisasContext *ctx, arg_fcvt_s_bf16 *a)
     return true;
 }
 
-/* Zvfp8/Zvfofp8min: bf16 <-> fp8 at SEW=8, the Zvfbfmin forms at SEW=16. */
+/* Zvfofp8min: bf16 <-> fp8 at SEW=8, the Zvfbfmin forms at SEW=16. */
 static bool trans_vfncvtbf16_sat_f_f_w(DisasContext *ctx,
                                        arg_vfncvtbf16_sat_f_f_w *a)
 {

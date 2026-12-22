@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * Zvfp8: SEW=8 fp8 conversions, bit-exact with the PSAL Spike fork.
+ * Zvfofp8min: SEW=8 fp8 conversions, bit-exact with the PSAL Spike fork.
  */
 #include "qemu/osdep.h"
 #include "qemu/bitops.h"
@@ -163,17 +163,6 @@ uint8_t pytorchsim_f32_to_fp8(uint32_t a, bool e5m2, bool sat, float_status *s)
                      (uint8_t)sig);
 }
 
-/* S/f8_convert.c:12-17: f8 -> f32 -> f16, exact; NaN -> 0x7E00 */
-uint16_t pytorchsim_fp8_to_f16(uint8_t a, bool e5m2, float_status *s)
-{
-    uint32_t f = fp8_to_f32(a, e5m2, s);
-
-    if ((f & 0x7FFFFFFFu) > 0x7F800000u) {
-        return 0x7E00;
-    }
-    return float32_to_float16(f, true, s);
-}
-
 /* S/f8_convert.c:53-62: exact and silent; any NaN is the canonical bf16 NaN */
 uint16_t pytorchsim_fp8_to_bf16(uint8_t a, bool e5m2, float_status *s)
 {
@@ -184,13 +173,6 @@ uint16_t pytorchsim_fp8_to_bf16(uint8_t a, bool e5m2, float_status *s)
     }
     f = fp8_to_f32(a, e5m2, s);
     return f >> 16;
-}
-
-/* S/f8_convert.c:26-30 */
-uint8_t pytorchsim_f16_to_fp8(uint16_t a, bool e5m2, float_status *s)
-{
-    return pytorchsim_f32_to_fp8(float16_to_float32(a, true, s), e5m2, false,
-                                 s);
 }
 
 /* S/f8_convert.c:39-49 */

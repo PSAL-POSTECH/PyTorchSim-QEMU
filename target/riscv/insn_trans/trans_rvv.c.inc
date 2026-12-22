@@ -100,11 +100,11 @@ static bool require_scale_rvfmin(DisasContext *s)
     }
 }
 
-/* Zvfp8: fp8 at SEW=8 is storage only; only its conversions are accepted. */
+/* Zvfofp8min: fp8 at SEW=8 is storage only; only its conversions are accepted. */
 static bool require_fp8(DisasContext *s)
 {
     return s->mstatus_fs != EXT_STATUS_DISABLED && s->sew == MO_8 &&
-           s->cfg_ptr->ext_zvfp8;
+           s->cfg_ptr->ext_zvfofp8min;
 }
 
 /*
@@ -2926,7 +2926,7 @@ GEN_OPFV_CVT_TRANS(vfcvt_f_x_v, vfcvt_f_x_v, RISCV_FRM_DYN)
 GEN_OPFV_CVT_TRANS(vfcvt_rtz_xu_f_v, vfcvt_xu_f_v, RISCV_FRM_RTZ)
 GEN_OPFV_CVT_TRANS(vfcvt_rtz_x_f_v, vfcvt_x_f_v, RISCV_FRM_RTZ)
 
-/* Zvfp8: one SEW=8 conversion, its checks done by the caller */
+/* Zvfofp8min: one SEW=8 conversion, its checks done by the caller */
 static bool gen_fp8_cvt(DisasContext *s, arg_rmr *a, gen_helper_gvec_3_ptr *fn)
 {
     uint32_t data = FIELD_DP32(0, VDATA, ALL_LANES, s->is_compute_kernel);
@@ -2999,19 +2999,9 @@ GEN_OPFV_WIDEN_TRANS(vfwcvt_xu_f_v, opxfv_widen_check, vfwcvt_xu_f_v,
                      RISCV_FRM_DYN)
 GEN_OPFV_WIDEN_TRANS(vfwcvt_x_f_v, opxfv_widen_check, vfwcvt_x_f_v,
                      RISCV_FRM_DYN)
-GEN_OPFV_WIDEN_TRANS(vfwcvt_f_f_v_hw, opffv_widen_check, vfwcvt_f_f_v,
+GEN_OPFV_WIDEN_TRANS(vfwcvt_f_f_v, opffv_widen_check, vfwcvt_f_f_v,
                      RISCV_FRM_DYN)
 
-/* Zvfp8: e8 is fp8 -> f16, Zfh needed too (Spike insns/vfwcvt_f_f_v.h) */
-static bool trans_vfwcvt_f_f_v(DisasContext *s, arg_rmr *a)
-{
-    if (s->sew == MO_8) {
-        return opfv_widen_check(s, a) && require_fp8(s) &&
-               s->cfg_ptr->ext_zfh &&
-               gen_fp8_cvt(s, a, gen_helper_vfwcvt_f_f_v_b);
-    }
-    return trans_vfwcvt_f_f_v_hw(s, a);
-}
 /* Reuse the helper functions from vfwcvt.xu.f.v and vfwcvt.x.f.v */
 GEN_OPFV_WIDEN_TRANS(vfwcvt_rtz_xu_f_v, opxfv_widen_check, vfwcvt_xu_f_v,
                      RISCV_FRM_RTZ)
@@ -3122,19 +3112,9 @@ GEN_OPFV_NARROW_TRANS(vfncvt_f_xu_w, opfxv_narrow_check, vfncvt_f_xu_w,
                       RISCV_FRM_DYN)
 GEN_OPFV_NARROW_TRANS(vfncvt_f_x_w, opfxv_narrow_check, vfncvt_f_x_w,
                       RISCV_FRM_DYN)
-GEN_OPFV_NARROW_TRANS(vfncvt_f_f_w_hw, opffv_narrow_check, vfncvt_f_f_w,
+GEN_OPFV_NARROW_TRANS(vfncvt_f_f_w, opffv_narrow_check, vfncvt_f_f_w,
                       RISCV_FRM_DYN)
 
-/* Zvfp8: e8 is f16 -> fp8, Zfh needed too (Spike insns/vfncvt_f_f_w.h) */
-static bool trans_vfncvt_f_f_w(DisasContext *s, arg_rmr *a)
-{
-    if (s->sew == MO_8) {
-        return opfv_narrow_check(s, a) && require_fp8(s) &&
-               s->cfg_ptr->ext_zfh &&
-               gen_fp8_cvt(s, a, gen_helper_vfncvt_f_f_w_b);
-    }
-    return trans_vfncvt_f_f_w_hw(s, a);
-}
 /* Reuse the helper function from vfncvt.f.f.w */
 GEN_OPFV_NARROW_TRANS(vfncvt_rod_f_f_w, opffv_rod_narrow_check, vfncvt_f_f_w,
                       RISCV_FRM_ROD)
@@ -3181,7 +3161,7 @@ GEN_OPXFV_NARROW_TRANS(vfncvt_x_f_w, vfncvt_x_f_w, RISCV_FRM_DYN)
 GEN_OPXFV_NARROW_TRANS(vfncvt_rtz_xu_f_w, vfncvt_xu_f_w, RISCV_FRM_RTZ)
 GEN_OPXFV_NARROW_TRANS(vfncvt_rtz_x_f_w, vfncvt_x_f_w, RISCV_FRM_RTZ)
 
-/* Zvfp8 quarter narrowing f32 -> fp8 (Spike VI_CHECK_QDS). */
+/* Zvfofp8min quarter narrowing f32 -> fp8 (Spike VI_CHECK_QDS). */
 static bool opfqv_narrow_check(DisasContext *s, arg_rmr *a)
 {
     bool ok = require_rvv(s) &&
