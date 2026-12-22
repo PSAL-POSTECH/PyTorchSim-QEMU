@@ -25,9 +25,72 @@ void report_config_error(const MachineConfig *m, const char *fmt, ...)
     exit(1);
 }
 
-/* The top-level scalars of a flat `key: value` YAML file, as written. */
+/* A mapping member's value: a scalar as written, else the file is refused. */
+static void add_member(GHashTable *values, const char *path, const char *key,
+                       const char *name, char *val)
+{
+    size_t vn;
+
+    val = g_strstrip(val);
+    vn = strlen(val);
+    if (*val == '[' || *val == '{' || *val == '|' || *val == '>' ||
+        *val == '&' || *val == '*') {
+        fprintf(stderr, "--machine-config=%s: %s.%s is not a scalar: a "
+                "mapping holds scalars one level deep\n", path, key, name);
+        exit(1);
+    }
+    if (!vn || !strcmp(val, "~") || !strcmp(val, "null") ||
+        !strcmp(val, "Null") || !strcmp(val, "NULL")) {
+        return;
+    }
+    if (vn >= 2 && (*val == '"' || *val == '\'') && val[vn - 1] == *val) {
+        val[vn - 1] = 0;
+        val++;
+    }
+    g_hash_table_replace(values, g_strdup_printf("%s.%s", key, name),
+                         g_strdup(val));
+}
+
+/* A flow mapping `{a: 1, b: 2}` of a key: one entry `key.a` for each member. */
+static void add_flow_mapping(GHashTable *values, const char *path,
+                             const char *key, char *val)
+{
+    size_t n = strlen(val);
+    char **members;
+
+    if (val[n - 1] != '}') {
+        fprintf(stderr, "--machine-config=%s: %s: a flow mapping on one "
+                "line, ending in }\n", path, key);
+        exit(1);
+    }
+    val[n - 1] = 0;
+    members = g_strsplit(val + 1, ",", -1);
+    for (char **m = members; *m; m++) {
+        char *colon = strchr(*m, ':');
+
+        if (!colon) {
+            if (*g_strstrip(*m)) {
+                fprintf(stderr, "--machine-config=%s: %s: '%s' is not "
+                        "name: value\n", path, key, *m);
+                exit(1);
+            }
+            continue;
+        }
+        *colon = 0;
+        add_member(values, path, key, g_strstrip(*m), colon + 1);
+    }
+    g_strfreev(members);
+}
+
+/*
+ * The top-level scalars of a `key: value` YAML file, as written; a key whose
+ * value is a one-level mapping gives one entry `key.member` per member.
+ */
 static GHashTable *read_config_table(const char *path)
 {
+    char *block = NULL;
+    size_t block_indent = 0;
+
     GHashTable *values = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                g_free, g_free);
     char *text, **lines;
@@ -55,10 +118,35 @@ static GHashTable *read_config_table(const char *path)
         if (!strcmp(line, "...")) {
             break;
         }
+        if (block && n && (line[0] == ' ' || line[0] == '\t')) {
+            char *text = line + strspn(line, " \t");
+            size_t indent = text - line;
+
+            if (*text == '#' || !*text) {
+                continue;
+            }
+            if (!block_indent) {
+                block_indent = indent;
+            }
+            colon = strstr(text, ": ");
+            if (indent > block_indent) {
+                fprintf(stderr, "--machine-config=%s: %s: a mapping holds "
+                        "scalars one level deep\n", path, block);
+                exit(1);
+            }
+            if (colon && text[0] != '-') {
+                *colon = 0;
+                add_member(values, path, block, g_strstrip(text), colon + 2);
+            }
+            continue;
+        }
         if (!n || line[0] == ' ' || line[0] == '\t' || line[0] == '#' ||
             line[0] == '%') {
             continue;
         }
+        g_free(block);
+        block = NULL;
+        block_indent = 0;
         if (line[0] == '-') {
             if (!content && (n == 1 || line[1] == ' ')) {
                 fprintf(stderr, "--machine-config=%s: the top level is a "
@@ -71,6 +159,8 @@ static GHashTable *read_config_table(const char *path)
         content = true;
         colon = strstr(line, ": ");
         if (!colon && line[n - 1] == ':') {
+            line[n - 1] = 0;
+            block = g_strdup(g_strstrip(line));
             continue;
         }
         if (!colon) {
@@ -87,6 +177,10 @@ static GHashTable *read_config_table(const char *path)
         }
         val = g_strstrip(val);
         size_t vn = strlen(val);
+        if (*val == '{') {
+            add_flow_mapping(values, path, key, val);
+            continue;
+        }
         if (!strcmp(key, "run_base_path")) {
             fprintf(stderr, "--machine-config=%s: run_base_path is the "
                     "simulator's key (PYTORCHSIM_BASE_PATH), not the "
@@ -106,6 +200,7 @@ static GHashTable *read_config_table(const char *path)
         }
         g_hash_table_replace(values, g_strdup(key), g_strdup(val));
     }
+    g_free(block);
     g_strfreev(lines);
     g_free(text);
     return values;
