@@ -49,7 +49,9 @@ Usage
     qemu-riscv64 <kernel.elf> [args]
 
 ``PYTORCHSIM_MACHINE_CONFIG``
-    Machine description. Without it, the simulator is upstream QEMU.
+    Machine description. Without it, the simulator is upstream QEMU. A key
+    whose value is a one-level mapping of scalars, ``key: {a: 1}``, reaches the
+    model as one entry ``key.a`` per member.
 ``PYTORCHSIM_EXTLIB``
     Coprocessor model library.
 ``PYTORCHSIM_BASE_PATH``
