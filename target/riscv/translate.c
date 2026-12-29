@@ -119,6 +119,7 @@ typedef struct DisasContext {
     bool vl_eq_vlmax;
     bool vl_runtime;
     bool is_compute_kernel;
+    bool altfmt;    /* vtype.altfmt: bf16 at SEW=16, E5M2 at SEW=8 */
     bool multi_lane;
     bool fp_hard;
     bool is_frm_rne;
@@ -233,6 +234,14 @@ static void gen_check_nanbox_h(TCGv_i64 out, TCGv_i64 in)
 {
     TCGv_i64 t_max = tcg_constant_i64(0xffffffffffff0000ull);
     TCGv_i64 t_nan = tcg_constant_i64(0xffffffffffff7e00ull);
+
+    tcg_gen_movcond_i64(TCG_COND_GEU, out, in, t_max, in, t_nan);
+}
+
+static void gen_check_nanbox_bf16(TCGv_i64 out, TCGv_i64 in)
+{
+    TCGv_i64 t_max = tcg_constant_i64(0xffffffffffff0000ull);
+    TCGv_i64 t_nan = tcg_constant_i64(0xffffffffffff7fc0ull);
 
     tcg_gen_movcond_i64(TCG_COND_GEU, out, in, t_max, in, t_nan);
 }
@@ -1438,6 +1447,8 @@ static void riscv_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     ctx->vtype = FIELD_DP64(ctx->vtype, VTYPE, VMA,
                             FIELD_EX32(tb_flags, TB_FLAGS, VMA));
     ctx->sew = FIELD_EX32(tb_flags, TB_FLAGS, SEW);
+    ctx->altfmt = FIELD_EX32(tb_flags, TB_FLAGS, ALTFMT);
+    ctx->vtype = FIELD_DP64(ctx->vtype, VTYPE, VEDIV, ctx->altfmt);
     ctx->lmul = sextract32(FIELD_EX32(tb_flags, TB_FLAGS, LMUL), 0, 3);
     ctx->vta = FIELD_EX32(tb_flags, TB_FLAGS, VTA) && cpu->cfg.rvv_ta_all_1s;
     ctx->vma = FIELD_EX32(tb_flags, TB_FLAGS, VMA) && cpu->cfg.rvv_ma_all_1s;

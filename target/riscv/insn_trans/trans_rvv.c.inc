@@ -32,6 +32,11 @@ static bool require_rvv(DisasContext *s)
     return s->mstatus_vs != EXT_STATUS_DISABLED;
 }
 
+/*
+ * With vtype.altfmt set, a floating-point operation is illegal but for those
+ * that have a form for it: bf16 at SEW=16 (Zvfbfa, require_bf16) and the
+ * conversions of Zvfofp8min at SEW=8.
+ */
 static bool require_rvf(DisasContext *s)
 {
     if (s->mstatus_fs == EXT_STATUS_DISABLED) {
@@ -40,7 +45,7 @@ static bool require_rvf(DisasContext *s)
 
     switch (s->sew) {
     case MO_16:
-        return s->cfg_ptr->ext_zvfh;
+        return s->cfg_ptr->ext_zvfh && !s->altfmt;
     case MO_32:
         return s->cfg_ptr->ext_zve32f;
     case MO_64:
@@ -58,7 +63,7 @@ static bool require_rvfmin(DisasContext *s)
 
     switch (s->sew) {
     case MO_16:
-        return s->cfg_ptr->ext_zvfhmin;
+        return s->cfg_ptr->ext_zvfhmin && !s->altfmt;
     case MO_32:
         return s->cfg_ptr->ext_zve32f;
     default:
@@ -74,9 +79,9 @@ static bool require_scale_rvf(DisasContext *s)
 
     switch (s->sew) {
     case MO_8:
-        return s->cfg_ptr->ext_zvfh;
+        return s->cfg_ptr->ext_zvfh && !s->altfmt;
     case MO_16:
-        return s->cfg_ptr->ext_zve32f;
+        return s->cfg_ptr->ext_zve32f && !s->altfmt;
     case MO_32:
         return s->cfg_ptr->ext_zve64d;
     default:
@@ -92,7 +97,7 @@ static bool require_scale_rvfmin(DisasContext *s)
 
     switch (s->sew) {
     case MO_16:
-        return s->cfg_ptr->ext_zve32f;
+        return s->cfg_ptr->ext_zve32f && !s->altfmt;
     case MO_32:
         return s->cfg_ptr->ext_zve64d;
     default:
@@ -195,6 +200,7 @@ static void translate_for_vtype(DisasContext *s, target_ulong vtype)
     s->vill = false;
     s->vtype = vtype;
     s->sew = FIELD_EX64(vtype, VTYPE, VSEW);
+    s->altfmt = FIELD_EX64(vtype, VTYPE, VEDIV) & 1;
     s->lmul = sextract32(FIELD_EX64(vtype, VTYPE, VLMUL), 0, 3);
     s->vta = FIELD_EX64(vtype, VTYPE, VTA) && s->cfg_vta_all_1s;
     s->vma = FIELD_EX64(vtype, VTYPE, VMA) && s->cfg_ptr->rvv_ma_all_1s;
@@ -2423,7 +2429,11 @@ static void do_nanbox(DisasContext *s, TCGv_i64 out, TCGv_i64 in)
 {
     switch (s->sew) {
     case 1:
-        gen_check_nanbox_h(out, in);
+        if (s->altfmt) {
+            gen_check_nanbox_bf16(out, in);
+        } else {
+            gen_check_nanbox_h(out, in);
+        }
         break;
     case 2:
         gen_check_nanbox_s(out, in);
@@ -2434,6 +2444,16 @@ static void do_nanbox(DisasContext *s, TCGv_i64 out, TCGv_i64 in)
     default:
         g_assert_not_reached();
     }
+}
+
+/*
+ * The part of Zvfbfa that is here: vfadd, vfsub, vfmul, vfmin and vfmax take
+ * bf16 at SEW=16 with vtype.altfmt set.
+ */
+static bool require_bf16(DisasContext *s)
+{
+    return s->mstatus_fs != EXT_STATUS_DISABLED && s->sew == MO_16 &&
+           s->altfmt && s->cfg_ptr->ext_zvfbfa;
 }
 
 /* Vector Single-Width Floating-Point Add/Subtract Instructions */
@@ -2450,8 +2470,16 @@ static bool opfvv_check(DisasContext *s, arg_rmrr *a)
            vext_check_sss(s, a->rd, a->rs1, a->rs2, a->vm);
 }
 
-/* OPFVV without GVEC IR */
-#define GEN_OPFVV_TRANS(NAME, CHECK)                               \
+static bool opfvv_bf16_check(DisasContext *s, arg_rmrr *a)
+{
+    return require_rvv(s) &&
+           (require_bf16(s) || require_rvf(s)) &&
+           vext_check_isa_ill(s) &&
+           vext_check_sss(s, a->rd, a->rs1, a->rs2, a->vm);
+}
+
+/* OPFVV without GVEC IR; BF16 is the helper at SEW=16 with altfmt */
+#define GEN_OPFVV_TRANS_ALT(NAME, CHECK, BF16)                     \
 static bool trans_##NAME(DisasContext *s, arg_rmrr *a)             \
 {                                                                  \
     if (CHECK(s, a)) {                                             \
@@ -2474,14 +2502,17 @@ static bool trans_##NAME(DisasContext *s, arg_rmrr *a)             \
                            vreg_ofs(s, a->rs2), tcg_env,           \
                            s->cfg_ptr->vlenb,                      \
                            s->cfg_ptr->vlenb, data,                \
-                           fns[s->sew - 1]);                       \
+                           s->altfmt ? BF16 : fns[s->sew - 1]);    \
         finalize_rvv_inst(s);                                      \
         return true;                                               \
     }                                                              \
     return false;                                                  \
 }
-GEN_OPFVV_TRANS(vfadd_vv, opfvv_check)
-GEN_OPFVV_TRANS(vfsub_vv, opfvv_check)
+#define GEN_OPFVV_TRANS(NAME, CHECK) GEN_OPFVV_TRANS_ALT(NAME, CHECK, NULL)
+#define GEN_OPFVV_BF16_TRANS(NAME) \
+    GEN_OPFVV_TRANS_ALT(NAME, opfvv_bf16_check, gen_helper_##NAME##_h_bf16)
+GEN_OPFVV_BF16_TRANS(vfadd_vv)
+GEN_OPFVV_BF16_TRANS(vfsub_vv)
 
 typedef void gen_helper_opfvf(TCGv_ptr, TCGv_ptr, TCGv_i64, TCGv_ptr,
                               TCGv_env, TCGv_i32);
@@ -2525,8 +2556,16 @@ static bool opfvf_check(DisasContext *s, arg_rmrr *a)
            vext_check_ss(s, a->rd, a->rs2, a->vm);
 }
 
-/* OPFVF without GVEC IR */
-#define GEN_OPFVF_TRANS(NAME, CHECK)                              \
+static bool opfvf_bf16_check(DisasContext *s, arg_rmrr *a)
+{
+    return require_rvv(s) &&
+           (require_bf16(s) || require_rvf(s)) &&
+           vext_check_isa_ill(s) &&
+           vext_check_ss(s, a->rd, a->rs2, a->vm);
+}
+
+/* OPFVF without GVEC IR; BF16 is the helper at SEW=16 with altfmt */
+#define GEN_OPFVF_TRANS_ALT(NAME, CHECK, BF16)                    \
 static bool trans_##NAME(DisasContext *s, arg_rmrr *a)            \
 {                                                                 \
     if (CHECK(s, a)) {                                            \
@@ -2544,13 +2583,16 @@ static bool trans_##NAME(DisasContext *s, arg_rmrr *a)            \
                           s->cfg_vta_all_1s);                     \
         data = FIELD_DP32(data, VDATA, VMA, s->vma);              \
         return opfvf_trans(a->rd, a->rs1, a->rs2, data,           \
-                           fns[s->sew - 1], s);                   \
+                           s->altfmt ? BF16 : fns[s->sew - 1], s); \
     }                                                             \
     return false;                                                 \
 }
+#define GEN_OPFVF_TRANS(NAME, CHECK) GEN_OPFVF_TRANS_ALT(NAME, CHECK, NULL)
+#define GEN_OPFVF_BF16_TRANS(NAME) \
+    GEN_OPFVF_TRANS_ALT(NAME, opfvf_bf16_check, gen_helper_##NAME##_h_bf16)
 
-GEN_OPFVF_TRANS(vfadd_vf,  opfvf_check)
-GEN_OPFVF_TRANS(vfsub_vf,  opfvf_check)
+GEN_OPFVF_BF16_TRANS(vfadd_vf)
+GEN_OPFVF_BF16_TRANS(vfsub_vf)
 GEN_OPFVF_TRANS(vfrsub_vf,  opfvf_check)
 
 /* Vector Widening Floating-Point Add/Subtract Instructions */
@@ -2718,9 +2760,9 @@ GEN_OPFWF_WIDEN_TRANS(vfwadd_wf)
 GEN_OPFWF_WIDEN_TRANS(vfwsub_wf)
 
 /* Vector Single-Width Floating-Point Multiply/Divide Instructions */
-GEN_OPFVV_TRANS(vfmul_vv, opfvv_check)
+GEN_OPFVV_BF16_TRANS(vfmul_vv)
 GEN_OPFVV_TRANS(vfdiv_vv, opfvv_check)
-GEN_OPFVF_TRANS(vfmul_vf,  opfvf_check)
+GEN_OPFVF_BF16_TRANS(vfmul_vf)
 GEN_OPFVF_TRANS(vfdiv_vf,  opfvf_check)
 GEN_OPFVF_TRANS(vfrdiv_vf,  opfvf_check)
 
@@ -2810,10 +2852,10 @@ GEN_OPFV_TRANS(vfrsqrt7_v, opfv_check, RISCV_FRM_DYN)
 GEN_OPFV_TRANS(vfrec7_v, opfv_check, RISCV_FRM_DYN)
 
 /* Vector Floating-Point MIN/MAX Instructions */
-GEN_OPFVV_TRANS(vfmin_vv, opfvv_check)
-GEN_OPFVV_TRANS(vfmax_vv, opfvv_check)
-GEN_OPFVF_TRANS(vfmin_vf, opfvf_check)
-GEN_OPFVF_TRANS(vfmax_vf, opfvf_check)
+GEN_OPFVV_BF16_TRANS(vfmin_vv)
+GEN_OPFVV_BF16_TRANS(vfmax_vv)
+GEN_OPFVF_BF16_TRANS(vfmin_vf)
+GEN_OPFVF_BF16_TRANS(vfmax_vf)
 
 /* Vector Floating-Point Sign-Injection Instructions */
 GEN_OPFVV_TRANS(vfsgnj_vv, opfvv_check)

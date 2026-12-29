@@ -125,6 +125,8 @@ static TCGTBCPUState riscv_get_tb_cpu_state(CPUState *cs)
                            (maxsz >= 8);
         flags = FIELD_DP32(flags, TB_FLAGS, VILL, env->vill);
         flags = FIELD_DP32(flags, TB_FLAGS, SEW, vsew);
+        flags = FIELD_DP32(flags, TB_FLAGS, ALTFMT,
+                           FIELD_EX64(env->vtype, VTYPE, VEDIV) & 1);
         flags = FIELD_DP32(flags, TB_FLAGS, LMUL,
                            FIELD_EX64(env->vtype, VTYPE, VLMUL));
         flags = FIELD_DP32(flags, TB_FLAGS, VL_EQ_VLMAX, vl_eq_vlmax);
@@ -697,6 +699,13 @@ void riscv_cpu_validate_set_extensions(RISCVCPU *cpu, Error **errp)
 
     if (cpu->cfg.ext_zvfbfmin && !cpu->cfg.ext_zve32f) {
         error_setg(errp, "Zvfbfmin extension depends on Zve32f extension");
+        return;
+    }
+
+    if (cpu->cfg.ext_zvfbfa &&
+        !(cpu->cfg.ext_zve32f && cpu->cfg.ext_zfbfmin)) {
+        error_setg(errp, "Zvfbfa extension requires Zve32f extension and "
+                         "Zfbfmin extension");
         return;
     }
 
