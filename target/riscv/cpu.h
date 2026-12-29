@@ -679,7 +679,9 @@ FIELD(TB_FLAGS, FS, 3, 2)
 /* Vector flags */
 FIELD(TB_FLAGS, VS, 5, 2)
 FIELD(TB_FLAGS, LMUL, 7, 3)
-FIELD(TB_FLAGS, SEW, 10, 3)
+FIELD(TB_FLAGS, SEW, 10, 2)
+/* vtype.altfmt; a vsew of 4 or more is vill, so SEW needs two bits */
+FIELD(TB_FLAGS, ALTFMT, 12, 1)
 FIELD(TB_FLAGS, VL_EQ_VLMAX, 13, 1)
 FIELD(TB_FLAGS, VILL, 14, 1)
 FIELD(TB_FLAGS, VSTART_EQ_ZERO, 15, 1)
@@ -855,7 +857,8 @@ static inline bool vext_vtype_ill(const RISCVCPUConfig *cfg, uint64_t s2,
     uint64_t vlmul = FIELD_EX64(s2, VTYPE, VLMUL);
     uint16_t sew = 8 << FIELD_EX64(s2, VTYPE, VSEW);
     uint8_t ediv = FIELD_EX64(s2, VTYPE, VEDIV);
-    bool altfmt_bad = (ediv & 1) && !(cfg->ext_zvfofp8min && sew == 8);
+    bool altfmt_bad = (ediv & 1) && !(cfg->ext_zvfofp8min && sew == 8) &&
+                      !(cfg->ext_zvfbfa && sew <= 16);
     uint64_t reserved = s2 & MAKE_64BIT_MASK(R_VTYPE_RESERVED_SHIFT,
                                              xlen - 1 - R_VTYPE_RESERVED_SHIFT);
     uint16_t vlen = cfg->vlenb << 3;
