@@ -34,8 +34,8 @@ static bool require_rvv(DisasContext *s)
 
 /*
  * With vtype.altfmt set, a floating-point operation is illegal but for those
- * that have a form for it: those of Zvfbfa that are here (require_bf16) and
- * the conversions of Zvfbfmin and Zvfofp8min.
+ * that have a form for it: those of Zvfbfa (require_bf16) and the conversions
+ * of Zvfbfmin and Zvfofp8min.
  */
 static bool require_rvf(DisasContext *s)
 {
@@ -2447,9 +2447,10 @@ static void do_nanbox(DisasContext *s, TCGv_i64 out, TCGv_i64 in)
 }
 
 /*
- * The part of Zvfbfa that is here takes bf16 with vtype.altfmt set. At SEW=16:
- * vfadd, vfsub, vfmul, vfmin, vfmax, the compares, vfclass, vfwadd and vfwsub.
- * At SEW=8: the conversions between bf16 and 8-bit integers.
+ * Zvfbfa takes bf16 with vtype.altfmt set. At SEW=16: every vector
+ * floating-point operation but division, square root, the reductions and the
+ * conversions with an integer. At SEW=8: the conversions between bf16 and 8-bit
+ * integers.
  */
 static bool require_bf16(DisasContext *s, MemOp sew)
 {
@@ -2604,14 +2605,13 @@ static bool trans_##NAME(DisasContext *s, arg_rmrr *a)            \
 
 GEN_OPFVF_BF16_TRANS(vfadd_vf, opfvf_bf16_check)
 GEN_OPFVF_BF16_TRANS(vfsub_vf, opfvf_bf16_check)
-GEN_OPFVF_TRANS(vfrsub_vf,  opfvf_check)
+GEN_OPFVF_BF16_TRANS(vfrsub_vf, opfvf_bf16_check)
 
 /* Vector Widening Floating-Point Add/Subtract Instructions */
 static bool opfvv_widen_check(DisasContext *s, arg_rmrr *a)
 {
     return require_rvv(s) &&
-           require_rvf(s) &&
-           require_scale_rvf(s) &&
+           require_widen_rvf_or_bf16(s) &&
            vext_check_isa_ill(s) &&
            vext_check_dss(s, a->rd, a->rs1, a->rs2, a->vm);
 }
@@ -2619,20 +2619,11 @@ static bool opfvv_widen_check(DisasContext *s, arg_rmrr *a)
 static bool opfvv_overwrite_widen_check(DisasContext *s, arg_rmrr *a)
 {
     return require_rvv(s) &&
-           require_rvf(s) &&
-           require_scale_rvf(s) &&
+           require_widen_rvf_or_bf16(s) &&
            vext_check_isa_ill(s) &&
            vext_check_dss(s, a->rd, a->rs1, a->rs2, a->vm) &&
            vext_check_input_eew(s, a->rd, s->sew + 1, a->rs1, s->sew, a->vm) &&
            vext_check_input_eew(s, a->rd, s->sew + 1, a->rs2, s->sew, a->vm);
-}
-
-static bool opfvv_widen_bf16_check(DisasContext *s, arg_rmrr *a)
-{
-    return require_rvv(s) &&
-           require_widen_rvf_or_bf16(s) &&
-           vext_check_isa_ill(s) &&
-           vext_check_dss(s, a->rd, a->rs1, a->rs2, a->vm);
 }
 
 /* OPFVV with WIDEN; BF16 is the helper at SEW=16 with altfmt */
@@ -2664,18 +2655,16 @@ static bool trans_##NAME(DisasContext *s, arg_rmrr *a)           \
 
 #define GEN_OPFVV_WIDEN_TRANS(NAME, CHECK) \
     GEN_OPFVV_WIDEN_TRANS_ALT(NAME, CHECK, NULL)
-#define GEN_OPFVV_WIDEN_BF16_TRANS(NAME) \
-    GEN_OPFVV_WIDEN_TRANS_ALT(NAME, opfvv_widen_bf16_check, \
-                              gen_helper_##NAME##_h_bf16)
+#define GEN_OPFVV_WIDEN_BF16_TRANS(NAME, CHECK) \
+    GEN_OPFVV_WIDEN_TRANS_ALT(NAME, CHECK, gen_helper_##NAME##_h_bf16)
 
-GEN_OPFVV_WIDEN_BF16_TRANS(vfwadd_vv)
-GEN_OPFVV_WIDEN_BF16_TRANS(vfwsub_vv)
+GEN_OPFVV_WIDEN_BF16_TRANS(vfwadd_vv, opfvv_widen_check)
+GEN_OPFVV_WIDEN_BF16_TRANS(vfwsub_vv, opfvv_widen_check)
 
 static bool opfvf_widen_check(DisasContext *s, arg_rmrr *a)
 {
     return require_rvv(s) &&
-           require_rvf(s) &&
-           require_scale_rvf(s) &&
+           require_widen_rvf_or_bf16(s) &&
            vext_check_isa_ill(s) &&
            vext_check_ds(s, a->rd, a->rs2, a->vm);
 }
@@ -2683,19 +2672,10 @@ static bool opfvf_widen_check(DisasContext *s, arg_rmrr *a)
 static bool opfvf_overwrite_widen_check(DisasContext *s, arg_rmrr *a)
 {
     return require_rvv(s) &&
-           require_rvf(s) &&
-           require_scale_rvf(s) &&
+           require_widen_rvf_or_bf16(s) &&
            vext_check_isa_ill(s) &&
            vext_check_ds(s, a->rd, a->rs2, a->vm) &&
            vext_check_input_eew(s, a->rd, s->sew + 1, a->rs2, s->sew, a->vm);
-}
-
-static bool opfvf_widen_bf16_check(DisasContext *s, arg_rmrr *a)
-{
-    return require_rvv(s) &&
-           require_widen_rvf_or_bf16(s) &&
-           vext_check_isa_ill(s) &&
-           vext_check_ds(s, a->rd, a->rs2, a->vm);
 }
 
 /* OPFVF with WIDEN; BF16 is the helper at SEW=16 with altfmt */
@@ -2718,14 +2698,11 @@ static bool trans_##NAME(DisasContext *s, arg_rmrr *a)           \
     return false;                                                \
 }
 
-#define GEN_OPFVF_WIDEN_TRANS(NAME, CHECK) \
-    GEN_OPFVF_WIDEN_TRANS_ALT(NAME, CHECK, NULL)
-#define GEN_OPFVF_WIDEN_BF16_TRANS(NAME) \
-    GEN_OPFVF_WIDEN_TRANS_ALT(NAME, opfvf_widen_bf16_check, \
-                              gen_helper_##NAME##_h_bf16)
+#define GEN_OPFVF_WIDEN_BF16_TRANS(NAME, CHECK) \
+    GEN_OPFVF_WIDEN_TRANS_ALT(NAME, CHECK, gen_helper_##NAME##_h_bf16)
 
-GEN_OPFVF_WIDEN_BF16_TRANS(vfwadd_vf)
-GEN_OPFVF_WIDEN_BF16_TRANS(vfwsub_vf)
+GEN_OPFVF_WIDEN_BF16_TRANS(vfwadd_vf, opfvf_widen_check)
+GEN_OPFVF_WIDEN_BF16_TRANS(vfwsub_vf, opfvf_widen_check)
 
 static bool opfwv_widen_check(DisasContext *s, arg_rmrr *a)
 {
@@ -2806,36 +2783,38 @@ GEN_OPFVF_TRANS(vfdiv_vf,  opfvf_check)
 GEN_OPFVF_TRANS(vfrdiv_vf,  opfvf_check)
 
 /* Vector Widening Floating-Point Multiply */
-GEN_OPFVV_WIDEN_TRANS(vfwmul_vv, opfvv_widen_check)
-GEN_OPFVF_WIDEN_TRANS(vfwmul_vf, opfvf_widen_check)
+GEN_OPFVV_WIDEN_BF16_TRANS(vfwmul_vv, opfvv_widen_check)
+GEN_OPFVF_WIDEN_BF16_TRANS(vfwmul_vf, opfvf_widen_check)
 
 /* Vector Single-Width Floating-Point Fused Multiply-Add Instructions */
-GEN_OPFVV_TRANS(vfmacc_vv, opfvv_check)
-GEN_OPFVV_TRANS(vfnmacc_vv, opfvv_check)
-GEN_OPFVV_TRANS(vfmsac_vv, opfvv_check)
-GEN_OPFVV_TRANS(vfnmsac_vv, opfvv_check)
-GEN_OPFVV_TRANS(vfmadd_vv, opfvv_check)
-GEN_OPFVV_TRANS(vfnmadd_vv, opfvv_check)
-GEN_OPFVV_TRANS(vfmsub_vv, opfvv_check)
-GEN_OPFVV_TRANS(vfnmsub_vv, opfvv_check)
-GEN_OPFVF_TRANS(vfmacc_vf, opfvf_check)
-GEN_OPFVF_TRANS(vfnmacc_vf, opfvf_check)
-GEN_OPFVF_TRANS(vfmsac_vf, opfvf_check)
-GEN_OPFVF_TRANS(vfnmsac_vf, opfvf_check)
-GEN_OPFVF_TRANS(vfmadd_vf, opfvf_check)
-GEN_OPFVF_TRANS(vfnmadd_vf, opfvf_check)
-GEN_OPFVF_TRANS(vfmsub_vf, opfvf_check)
-GEN_OPFVF_TRANS(vfnmsub_vf, opfvf_check)
+GEN_OPFVV_BF16_TRANS(vfmacc_vv, opfvv_bf16_check)
+GEN_OPFVV_BF16_TRANS(vfnmacc_vv, opfvv_bf16_check)
+GEN_OPFVV_BF16_TRANS(vfmsac_vv, opfvv_bf16_check)
+GEN_OPFVV_BF16_TRANS(vfnmsac_vv, opfvv_bf16_check)
+GEN_OPFVV_BF16_TRANS(vfmadd_vv, opfvv_bf16_check)
+GEN_OPFVV_BF16_TRANS(vfnmadd_vv, opfvv_bf16_check)
+GEN_OPFVV_BF16_TRANS(vfmsub_vv, opfvv_bf16_check)
+GEN_OPFVV_BF16_TRANS(vfnmsub_vv, opfvv_bf16_check)
+GEN_OPFVF_BF16_TRANS(vfmacc_vf, opfvf_bf16_check)
+GEN_OPFVF_BF16_TRANS(vfnmacc_vf, opfvf_bf16_check)
+GEN_OPFVF_BF16_TRANS(vfmsac_vf, opfvf_bf16_check)
+GEN_OPFVF_BF16_TRANS(vfnmsac_vf, opfvf_bf16_check)
+GEN_OPFVF_BF16_TRANS(vfmadd_vf, opfvf_bf16_check)
+GEN_OPFVF_BF16_TRANS(vfnmadd_vf, opfvf_bf16_check)
+GEN_OPFVF_BF16_TRANS(vfmsub_vf, opfvf_bf16_check)
+GEN_OPFVF_BF16_TRANS(vfnmsub_vf, opfvf_bf16_check)
 
 /* Vector Widening Floating-Point Fused Multiply-Add Instructions */
-GEN_OPFVV_WIDEN_TRANS(vfwmacc_vv, opfvv_overwrite_widen_check)
-GEN_OPFVV_WIDEN_TRANS(vfwnmacc_vv, opfvv_overwrite_widen_check)
-GEN_OPFVV_WIDEN_TRANS(vfwmsac_vv, opfvv_overwrite_widen_check)
-GEN_OPFVV_WIDEN_TRANS(vfwnmsac_vv, opfvv_overwrite_widen_check)
-GEN_OPFVF_WIDEN_TRANS(vfwmacc_vf, opfvf_overwrite_widen_check)
-GEN_OPFVF_WIDEN_TRANS(vfwnmacc_vf, opfvf_overwrite_widen_check)
-GEN_OPFVF_WIDEN_TRANS(vfwmsac_vf, opfvf_overwrite_widen_check)
-GEN_OPFVF_WIDEN_TRANS(vfwnmsac_vf, opfvf_overwrite_widen_check)
+GEN_OPFVV_WIDEN_TRANS_ALT(vfwmacc_vv, opfvv_overwrite_widen_check,
+                          gen_helper_vfwmaccbf16_vv)
+GEN_OPFVV_WIDEN_BF16_TRANS(vfwnmacc_vv, opfvv_overwrite_widen_check)
+GEN_OPFVV_WIDEN_BF16_TRANS(vfwmsac_vv, opfvv_overwrite_widen_check)
+GEN_OPFVV_WIDEN_BF16_TRANS(vfwnmsac_vv, opfvv_overwrite_widen_check)
+GEN_OPFVF_WIDEN_TRANS_ALT(vfwmacc_vf, opfvf_overwrite_widen_check,
+                          gen_helper_vfwmaccbf16_vf)
+GEN_OPFVF_WIDEN_BF16_TRANS(vfwnmacc_vf, opfvf_overwrite_widen_check)
+GEN_OPFVF_WIDEN_BF16_TRANS(vfwmsac_vf, opfvf_overwrite_widen_check)
+GEN_OPFVF_WIDEN_BF16_TRANS(vfwnmsac_vf, opfvf_overwrite_widen_check)
 
 /* Vector Floating-Point Square-Root Instruction */
 
@@ -2875,7 +2854,17 @@ static bool do_opfv(DisasContext *s, arg_rmr *a,
     return false;
 }
 
-#define GEN_OPFV_TRANS(NAME, CHECK, FRM)               \
+static bool opfv_bf16_check(DisasContext *s, arg_rmr *a)
+{
+    return require_rvv(s) &&
+           require_rvf_or_bf16(s) &&
+           vext_check_isa_ill(s) &&
+           /* OPFV instructions ignore vs1 check */
+           vext_check_ss(s, a->rd, a->rs2, a->vm);
+}
+
+/* BF16 is the helper at SEW=16 with altfmt */
+#define GEN_OPFV_TRANS_ALT(NAME, CHECK, FRM, BF16)     \
 static bool trans_##NAME(DisasContext *s, arg_rmr *a)  \
 {                                                      \
     static gen_helper_gvec_3_ptr * const fns[3] = {    \
@@ -2883,12 +2872,17 @@ static bool trans_##NAME(DisasContext *s, arg_rmr *a)  \
         gen_helper_##NAME##_w,                         \
         gen_helper_##NAME##_d                          \
     };                                                 \
-    return do_opfv(s, a, s->sew ? fns[s->sew - 1] : NULL, CHECK, FRM); \
+    return do_opfv(s, a, s->altfmt ? BF16 :            \
+                         s->sew ? fns[s->sew - 1] : NULL, CHECK, FRM); \
 }
+#define GEN_OPFV_TRANS(NAME, CHECK, FRM) \
+    GEN_OPFV_TRANS_ALT(NAME, CHECK, FRM, NULL)
+#define GEN_OPFV_BF16_TRANS(NAME, CHECK, FRM) \
+    GEN_OPFV_TRANS_ALT(NAME, CHECK, FRM, gen_helper_##NAME##_h_bf16)
 
 GEN_OPFV_TRANS(vfsqrt_v, opfv_check, RISCV_FRM_DYN)
-GEN_OPFV_TRANS(vfrsqrt7_v, opfv_check, RISCV_FRM_DYN)
-GEN_OPFV_TRANS(vfrec7_v, opfv_check, RISCV_FRM_DYN)
+GEN_OPFV_BF16_TRANS(vfrsqrt7_v, opfv_bf16_check, RISCV_FRM_DYN)
+GEN_OPFV_BF16_TRANS(vfrec7_v, opfv_bf16_check, RISCV_FRM_DYN)
 
 /* Vector Floating-Point MIN/MAX Instructions */
 GEN_OPFVV_BF16_TRANS(vfmin_vv, opfvv_bf16_check)
@@ -2896,13 +2890,13 @@ GEN_OPFVV_BF16_TRANS(vfmax_vv, opfvv_bf16_check)
 GEN_OPFVF_BF16_TRANS(vfmin_vf, opfvf_bf16_check)
 GEN_OPFVF_BF16_TRANS(vfmax_vf, opfvf_bf16_check)
 
-/* Vector Floating-Point Sign-Injection Instructions */
-GEN_OPFVV_TRANS(vfsgnj_vv, opfvv_check)
-GEN_OPFVV_TRANS(vfsgnjn_vv, opfvv_check)
-GEN_OPFVV_TRANS(vfsgnjx_vv, opfvv_check)
-GEN_OPFVF_TRANS(vfsgnj_vf, opfvf_check)
-GEN_OPFVF_TRANS(vfsgnjn_vf, opfvf_check)
-GEN_OPFVF_TRANS(vfsgnjx_vf, opfvf_check)
+/* Vector Floating-Point Sign-Injection; one helper for f16 and bf16 */
+GEN_OPFVV_TRANS_ALT(vfsgnj_vv, opfvv_bf16_check, gen_helper_vfsgnj_vv_h)
+GEN_OPFVV_TRANS_ALT(vfsgnjn_vv, opfvv_bf16_check, gen_helper_vfsgnjn_vv_h)
+GEN_OPFVV_TRANS_ALT(vfsgnjx_vv, opfvv_bf16_check, gen_helper_vfsgnjx_vv_h)
+GEN_OPFVF_TRANS_ALT(vfsgnj_vf, opfvf_bf16_check, gen_helper_vfsgnj_vf_h)
+GEN_OPFVF_TRANS_ALT(vfsgnjn_vf, opfvf_bf16_check, gen_helper_vfsgnjn_vf_h)
+GEN_OPFVF_TRANS_ALT(vfsgnjx_vf, opfvf_bf16_check, gen_helper_vfsgnjx_vf_h)
 
 /* Vector Floating-Point Compare Instructions */
 static bool opfvv_cmp_check(DisasContext *s, arg_rmrr *a)
@@ -2934,34 +2928,15 @@ GEN_OPFVF_BF16_TRANS(vmfgt_vf, opfvf_cmp_check)
 GEN_OPFVF_BF16_TRANS(vmfge_vf, opfvf_cmp_check)
 
 /* Vector Floating-Point Classify Instruction */
-static bool opfv_bf16_check(DisasContext *s, arg_rmr *a)
-{
-    return require_rvv(s) &&
-           require_rvf_or_bf16(s) &&
-           vext_check_isa_ill(s) &&
-           /* OPFV instructions ignore vs1 check */
-           vext_check_ss(s, a->rd, a->rs2, a->vm);
-}
+GEN_OPFV_BF16_TRANS(vfclass_v, opfv_bf16_check, RISCV_FRM_DYN)
 
-static bool trans_vfclass_v(DisasContext *s, arg_rmr *a)
-{
-    static gen_helper_gvec_3_ptr * const fns[3] = {
-        gen_helper_vfclass_v_h,
-        gen_helper_vfclass_v_w,
-        gen_helper_vfclass_v_d
-    };
-    return do_opfv(s, a, s->altfmt ? gen_helper_vfclass_v_h_bf16 :
-                         s->sew ? fns[s->sew - 1] : NULL,
-                   opfv_bf16_check, RISCV_FRM_DYN);
-}
-
-/* Vector Floating-Point Merge Instruction */
-GEN_OPFVF_TRANS(vfmerge_vfm,  opfvf_check)
+/* Vector Floating-Point Merge Instruction; one helper for f16 and bf16 */
+GEN_OPFVF_TRANS_ALT(vfmerge_vfm, opfvf_bf16_check, gen_helper_vfmerge_vfm_h)
 
 static bool trans_vfmv_v_f(DisasContext *s, arg_vfmv_v_f *a)
 {
     if (require_rvv(s) &&
-        require_rvf(s) &&
+        require_rvf_or_bf16(s) &&
         vext_check_isa_ill(s) &&
         require_align(a->rd, s->lmul)) {
         gen_set_rm(s, RISCV_FRM_DYN);
@@ -3065,11 +3040,12 @@ static bool opxfv_widen_check(DisasContext *s, arg_rmr *a)
 static bool opffv_widen_check(DisasContext *s, arg_rmr *a)
 {
     return opfv_widen_check(s, a) &&
-           require_rvfmin(s) &&
-           require_scale_rvfmin(s);
+           (require_bf16(s, MO_16) ||
+            (require_rvfmin(s) && require_scale_rvfmin(s)));
 }
 
-#define GEN_OPFV_WIDEN_TRANS(NAME, CHECK, HELPER, FRM)             \
+/* BF16 is the helper at SEW=16 with altfmt */
+#define GEN_OPFV_WIDEN_TRANS_ALT(NAME, CHECK, HELPER, FRM, BF16)   \
 static bool trans_##NAME(DisasContext *s, arg_rmr *a)              \
 {                                                                  \
     if (CHECK(s, a)) {                                             \
@@ -3088,19 +3064,22 @@ static bool trans_##NAME(DisasContext *s, arg_rmr *a)              \
                            vreg_ofs(s, a->rs2), tcg_env,           \
                            s->cfg_ptr->vlenb,                      \
                            s->cfg_ptr->vlenb, data,                \
-                           fns[s->sew - 1]);                       \
+                           s->altfmt ? BF16 : fns[s->sew - 1]);    \
         finalize_rvv_inst(s);                                      \
         return true;                                               \
     }                                                              \
     return false;                                                  \
 }
 
+#define GEN_OPFV_WIDEN_TRANS(NAME, CHECK, HELPER, FRM) \
+    GEN_OPFV_WIDEN_TRANS_ALT(NAME, CHECK, HELPER, FRM, NULL)
+
 GEN_OPFV_WIDEN_TRANS(vfwcvt_xu_f_v, opxfv_widen_check, vfwcvt_xu_f_v,
                      RISCV_FRM_DYN)
 GEN_OPFV_WIDEN_TRANS(vfwcvt_x_f_v, opxfv_widen_check, vfwcvt_x_f_v,
                      RISCV_FRM_DYN)
-GEN_OPFV_WIDEN_TRANS(vfwcvt_f_f_v, opffv_widen_check, vfwcvt_f_f_v,
-                     RISCV_FRM_DYN)
+GEN_OPFV_WIDEN_TRANS_ALT(vfwcvt_f_f_v, opffv_widen_check, vfwcvt_f_f_v,
+                         RISCV_FRM_DYN, gen_helper_vfwcvtbf16_f_f_v)
 
 /* Reuse the helper functions from vfwcvt.xu.f.v and vfwcvt.x.f.v */
 GEN_OPFV_WIDEN_TRANS(vfwcvt_rtz_xu_f_v, opxfv_widen_check, vfwcvt_xu_f_v,
@@ -3172,18 +3151,18 @@ static bool opfxv_narrow_check(DisasContext *s, arg_rmr *a)
 static bool opffv_narrow_check(DisasContext *s, arg_rmr *a)
 {
     return opfv_narrow_check(s, a) &&
-           require_rvfmin(s) &&
-           require_scale_rvfmin(s);
+           (require_bf16(s, MO_16) ||
+            (require_rvfmin(s) && require_scale_rvfmin(s)));
 }
 
 static bool opffv_rod_narrow_check(DisasContext *s, arg_rmr *a)
 {
     return opfv_narrow_check(s, a) &&
-           require_rvf(s) &&
-           require_scale_rvf(s);
+           require_widen_rvf_or_bf16(s);
 }
 
-#define GEN_OPFV_NARROW_TRANS(NAME, CHECK, HELPER, FRM)            \
+/* BF16 is the helper at SEW=16 with altfmt */
+#define GEN_OPFV_NARROW_TRANS_ALT(NAME, CHECK, HELPER, FRM, BF16)  \
 static bool trans_##NAME(DisasContext *s, arg_rmr *a)              \
 {                                                                  \
     if (CHECK(s, a)) {                                             \
@@ -3202,23 +3181,27 @@ static bool trans_##NAME(DisasContext *s, arg_rmr *a)              \
                            vreg_ofs(s, a->rs2), tcg_env,           \
                            s->cfg_ptr->vlenb,                      \
                            s->cfg_ptr->vlenb, data,                \
-                           fns[s->sew - 1]);                       \
+                           s->altfmt ? BF16 : fns[s->sew - 1]);    \
         finalize_rvv_inst(s);                                      \
         return true;                                               \
     }                                                              \
     return false;                                                  \
 }
 
+#define GEN_OPFV_NARROW_TRANS(NAME, CHECK, HELPER, FRM) \
+    GEN_OPFV_NARROW_TRANS_ALT(NAME, CHECK, HELPER, FRM, NULL)
+
 GEN_OPFV_NARROW_TRANS(vfncvt_f_xu_w, opfxv_narrow_check, vfncvt_f_xu_w,
                       RISCV_FRM_DYN)
 GEN_OPFV_NARROW_TRANS(vfncvt_f_x_w, opfxv_narrow_check, vfncvt_f_x_w,
                       RISCV_FRM_DYN)
-GEN_OPFV_NARROW_TRANS(vfncvt_f_f_w, opffv_narrow_check, vfncvt_f_f_w,
-                      RISCV_FRM_DYN)
+GEN_OPFV_NARROW_TRANS_ALT(vfncvt_f_f_w, opffv_narrow_check, vfncvt_f_f_w,
+                          RISCV_FRM_DYN, gen_helper_vfncvtbf16_f_f_w)
 
-/* Reuse the helper function from vfncvt.f.f.w */
-GEN_OPFV_NARROW_TRANS(vfncvt_rod_f_f_w, opffv_rod_narrow_check, vfncvt_f_f_w,
-                      RISCV_FRM_ROD)
+/* Reuse the helper functions from vfncvt.f.f.w */
+GEN_OPFV_NARROW_TRANS_ALT(vfncvt_rod_f_f_w, opffv_rod_narrow_check,
+                          vfncvt_f_f_w, RISCV_FRM_ROD,
+                          gen_helper_vfncvtbf16_f_f_w)
 
 static bool opxfv_narrow_check(DisasContext *s, arg_rmr *a)
 {
@@ -3748,7 +3731,7 @@ static bool trans_vmv_s_x(DisasContext *s, arg_vmv_s_x *a)
 static bool trans_vfmv_f_s(DisasContext *s, arg_vfmv_f_s *a)
 {
     if (require_rvv(s) &&
-        require_rvf(s) &&
+        require_rvf_or_bf16(s) &&
         vext_check_isa_ill(s)) {
         gen_set_rm(s, RISCV_FRM_DYN);
 
@@ -3776,7 +3759,7 @@ static bool trans_vfmv_f_s(DisasContext *s, arg_vfmv_f_s *a)
 static bool trans_vfmv_s_f(DisasContext *s, arg_vfmv_s_f *a)
 {
     if (require_rvv(s) &&
-        require_rvf(s) &&
+        require_rvf_or_bf16(s) &&
         vext_check_isa_ill(s)) {
         gen_set_rm(s, RISCV_FRM_DYN);
 
@@ -3832,17 +3815,19 @@ GEN_OPIVI_TRANS(vslidedown_vi, IMM_ZX, vslidedown_vx, slidedown_check)
 static bool fslideup_check(DisasContext *s, arg_rmrr *a)
 {
     return slideup_check(s, a) &&
-           require_rvf(s);
+           require_rvf_or_bf16(s);
 }
 
 static bool fslidedown_check(DisasContext *s, arg_rmrr *a)
 {
     return slidedown_check(s, a) &&
-           require_rvf(s);
+           require_rvf_or_bf16(s);
 }
 
-GEN_OPFVF_TRANS(vfslide1up_vf, fslideup_check)
-GEN_OPFVF_TRANS(vfslide1down_vf, fslidedown_check)
+/* One helper for f16 and bf16 */
+GEN_OPFVF_TRANS_ALT(vfslide1up_vf, fslideup_check, gen_helper_vfslide1up_vf_h)
+GEN_OPFVF_TRANS_ALT(vfslide1down_vf, fslidedown_check,
+                    gen_helper_vfslide1down_vf_h)
 
 /* Vector Register Gather Instruction */
 static bool vrgather_vv_check(DisasContext *s, arg_rmrr *a)
