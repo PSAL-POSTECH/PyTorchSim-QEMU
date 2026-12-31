@@ -79,6 +79,14 @@ typedef struct DisasContext {
     RISCVMXL address_xl;
     uint32_t misa_ext;
     uint32_t opcode;
+    /*
+     * The word in front of a 64-bit vector insn, 0 for none:
+     * [9:7], [12:10], [15:13] bits 7-5 of vd, vs1, vs2;
+     * [19:16] the mask register;
+     * [31:20] the signed byte offset of a load or a store.
+     */
+    uint32_t wide;
+    uint32_t mask_reg;
     RISCVExtStatus mstatus_fs;
     RISCVExtStatus mstatus_vs;
     uint32_t mem_idx;
@@ -934,6 +942,21 @@ static int ex_rvc_shiftri(DisasContext *ctx, int imm)
     return imm;
 }
 
+static int ex_wide_rd(DisasContext *ctx, int reg)
+{
+    return reg | extract32(ctx->wide, 7, 3) << 5;
+}
+
+static int ex_wide_rs1(DisasContext *ctx, int reg)
+{
+    return reg | extract32(ctx->wide, 10, 3) << 5;
+}
+
+static int ex_wide_rs2(DisasContext *ctx, int reg)
+{
+    return reg | extract32(ctx->wide, 13, 3) << 5;
+}
+
 /* Include the auto-generated decoder for 32 bit insn */
 #include "decode-insn32.c.inc"
 
@@ -1297,7 +1320,7 @@ static uint32_t opcode_at(DisasContextBase *dcbase, target_ulong pc)
 #include "decode-XVentanaCondOps.c.inc"
 
 /* The specification allows for longer insns, but not supported by qemu. */
-#define MAX_INSN_LEN  4
+#define MAX_INSN_LEN  8
 
 /* Whether a custom-1/custom-2 insn is owned by the Coprocessor model. */
 static bool has_pytorchsim_model_p(const RISCVCPUConfig *cfg)
@@ -1324,7 +1347,8 @@ static bool decode_pytorchsim(DisasContext *ctx, uint32_t insn)
         mark_vs_dirty(ctx);
     }
     decode_save_opc(ctx, 0);
-    gen_helper_pytorchsim_coprocessor(tcg_env, tcg_constant_i32(insn));
+    gen_helper_pytorchsim_coprocessor(tcg_env, tcg_constant_i32(insn),
+                                      tcg_constant_i32(ctx->wide));
     ctx->vstart_eq_zero = true;
     ctx->tb_state_kept = false;
     return true;
@@ -1357,6 +1381,46 @@ static bool insn_keeps_tb_state(uint32_t opcode, int len)
     }
 }
 
+/*
+ * Whether a widening word can precede an insn: OP-V, a vector load or store,
+ * VCIX. It has bits only for fields that name a vector register in some
+ * instruction of the format, and an offset only for a unit-stride or
+ * whole-register access.
+ */
+static bool can_widen(uint32_t wide, uint32_t insn)
+{
+    uint32_t funct3 = extract32(insn, 12, 3);
+    uint32_t mop = extract32(insn, 26, 2);
+    bool vd = true, vs1, vs2 = true, offset = false;
+
+    switch (insn & 0x7f) {
+    case 0x57:
+        /* VWXUNARY0 and VWFUNARY0 write a scalar */
+        vd = extract32(insn, 26, 6) != 0x10 || (funct3 != 1 && funct3 != 2);
+        vs1 = funct3 <= 2;
+        if (funct3 == 7) {
+            return false;
+        }
+        break;
+    case 0x5b:
+        vs1 = funct3 == 0;
+        break;
+    case 0x07: case 0x27:
+        if (funct3 >= 1 && funct3 <= 4) {
+            return false;
+        }
+        vs1 = false;
+        vs2 = mop & 1;
+        offset = mop == 0;
+        break;
+    default:
+        return false;
+    }
+    return (vd || !extract32(wide, 7, 3)) && (vs1 || !extract32(wide, 10, 3)) &&
+           (vs2 || !extract32(wide, 13, 3)) &&
+           (offset || !extract32(wide, 20, 12));
+}
+
 static void decode_opc(CPURISCVState *env, DisasContext *ctx)
 {
     uint32_t opcode;
@@ -1382,7 +1446,7 @@ static void decode_opc(CPURISCVState *env, DisasContext *ctx)
     }
     ctx->ol = ctx->xl;
 
-    ctx->cur_insn_len = insn_len((uint16_t)opcode);
+    ctx->cur_insn_len = insn_len(ctx->cfg_ptr, (uint16_t)opcode);
     if (!insn_keeps_tb_state(opcode, ctx->cur_insn_len)) {
         ctx->tb_state_kept = false;
     }
@@ -1405,6 +1469,21 @@ static void decode_opc(CPURISCVState *env, DisasContext *ctx)
                                                ctx->base.pc_next + 2));
         }
         ctx->opcode = opcode;
+        ctx->wide = 0;
+        ctx->mask_reg = 0;
+        if (ctx->cur_insn_len == 8) {
+            target_ulong pc = ctx->base.pc_next + 4;
+
+            ctx->wide = opcode;
+            opcode = translator_lduw(env, &ctx->base, pc);
+            opcode |= (uint32_t)translator_lduw(env, &ctx->base, pc + 2) << 16;
+            if (!can_widen(ctx->wide, opcode)) {
+                gen_exception_illegal(ctx);
+                return;
+            }
+            ctx->opcode = opcode;
+            ctx->mask_reg = extract32(ctx->wide, 16, 4);
+        }
 
         for (guint i = 0; i < ctx->decoders->len; ++i) {
             riscv_cpu_decode_fn func = g_ptr_array_index(ctx->decoders, i);
@@ -1562,7 +1641,7 @@ static void riscv_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
             if (page_ofs > TARGET_PAGE_SIZE - MAX_INSN_LEN) {
                 uint16_t next_insn =
                     translator_lduw(env, &ctx->base, ctx->base.pc_next);
-                int len = insn_len(next_insn);
+                int len = insn_len(ctx->cfg_ptr, next_insn);
 
                 if (!translator_is_same_page(&ctx->base, ctx->base.pc_next + len - 1)) {
                     ctx->base.is_jmp = DISAS_TOO_MANY;

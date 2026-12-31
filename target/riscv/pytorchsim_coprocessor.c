@@ -163,7 +163,7 @@ static void *host_vreg(void *c, uint32_t lane, uint32_t reg, int will_write)
 {
     CPURISCVState *env = ((CopContext *)c)->env;
     validate_register_index("lane", lane, env->pytorchsim.lanes);
-    validate_register_index("vector register", reg, 32);
+    validate_register_index("vector register", reg, RV_VREGS);
     return vext_lane_ptr(env, (uint8_t *)env->vreg +
                               (size_t)reg * env->pytorchsim.vlenb, lane);
 }
@@ -273,7 +273,8 @@ static void host_write_mem(void *c, uint64_t addr, const void *src,
 /* Spike:150 dispatch(): hand the instruction to the model, then vstart = 0.
    reexecute is 0: under linux-user a faulting access leaves by siglongjmp
    and the instruction does not run again. */
-void helper_pytorchsim_coprocessor(CPURISCVState *env, uint32_t bits)
+void helper_pytorchsim_coprocessor(CPURISCVState *env, uint32_t bits,
+                                   uint32_t wide)
 {
     CopContext h = { env, GETPC(), 0, 0, 0, 0 };
     cp_exec_context context = {
@@ -286,6 +287,7 @@ void helper_pytorchsim_coprocessor(CPURISCVState *env, uint32_t bits)
         bits, (uint32_t)env->vl,
         8u << FIELD_EX64(env->vtype, VTYPE, VSEW),
         vlmul >= 4 ? vlmul - 8 : vlmul,
+        wide,
     };
 
     loaded_descriptor->execute(env->pytorchsim.instance, &context, &decoded);

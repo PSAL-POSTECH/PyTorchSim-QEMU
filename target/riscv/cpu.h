@@ -221,7 +221,8 @@ struct CPUArchState {
     target_ulong gprh[32]; /* 64 top bits of the 128-bit registers */
 
     /* vector coprocessor state. */
-    uint64_t vreg[32 * RV_VLEN_MAX / 64] QEMU_ALIGNED(16);
+#define RV_VREGS 256
+    uint64_t vreg[RV_VREGS * RV_VLEN_MAX / 64] QEMU_ALIGNED(16);
     PyTorchSimState pytorchsim;
     target_ulong vxrm;
     target_ulong vxsat;

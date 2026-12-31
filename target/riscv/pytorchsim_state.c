@@ -148,7 +148,7 @@ void pytorchsim_initialize_state(CPUArchState *env, const char *elf_path,
         }
     }
 
-    t->lane_stride = 32ull * t->vlenb + PYTORCHSIM_LANE_PAD;
+    t->lane_stride = (uint64_t)RV_VREGS * t->vlenb + PYTORCHSIM_LANE_PAD;
     if (t->lanes > 1) {
         t->lane_vreg = g_malloc0((t->lanes - 1) * t->lane_stride);
     }
