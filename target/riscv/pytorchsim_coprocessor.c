@@ -137,6 +137,8 @@ typedef struct CopContext {
     CPURISCVState *env;
     uintptr_t ra;
     vaddr rd_lo, rd_hi, wr_lo, wr_hi;
+    /* The registers the model's 5-bit numbers name, read and written */
+    uint8_t read_reg[32], write_reg[32];
 } CopContext;
 
 /* A register a model asks for that does not exist is the model's bug. */
@@ -164,6 +166,8 @@ static void *host_vreg(void *c, uint32_t lane, uint32_t reg, int will_write)
     CPURISCVState *env = ((CopContext *)c)->env;
     validate_register_index("lane", lane, env->pytorchsim.lanes);
     validate_register_index("vector register", reg, 32);
+    reg = will_write ? ((CopContext *)c)->write_reg[reg]
+                     : ((CopContext *)c)->read_reg[reg];
     return vext_lane_ptr(env, (uint8_t *)env->vreg +
                               (size_t)reg * env->pytorchsim.vlenb, lane);
 }
@@ -270,10 +274,53 @@ static void host_write_mem(void *c, uint64_t addr, const void *src,
     }
 }
 
+/*
+ * The model knows 5-bit register numbers. One it reads whose number another
+ * operand has, with other bits 7-5, goes to it under a number none has.
+ */
+static uint32_t name_registers(CopContext *h, uint32_t bits, uint32_t wide)
+{
+    static const int field[3] = { 7, 20, 15 };      /* vd, vs2, vs1 */
+    static const int high[3] = { 7, 13, 10 };       /* bits 7-5, in wide */
+    uint32_t shape = extract32(bits, 28, 4), taken = 0;
+    const bool read[3] = { shape == 0xa || shape == 0xf, shape != 0,
+                           extract32(bits, 12, 3) == 0 };
+    uint32_t number[3];
+
+    for (int i = 0; i < 32; i++) {
+        h->read_reg[i] = h->write_reg[i] = i;
+    }
+    if (!wide) {
+        return bits;
+    }
+    for (int i = 0; i < 3; i++) {
+        number[i] = extract32(bits, field[i], 5);
+        taken |= read[i] ? 1u << number[i] : 0;
+    }
+    h->write_reg[number[0]] = number[0] | extract32(wide, 7, 3) << 5;
+    for (int i = 0, named = 0; i < 3; i++) {
+        uint32_t reg = number[i] | extract32(wide, high[i], 3) << 5;
+        uint32_t name = number[i];
+
+        if (!read[i]) {
+            continue;
+        }
+        if ((named >> name & 1) && h->read_reg[name] != reg) {
+            name = ctz32(~taken);
+            taken |= 1u << name;
+            bits = deposit32(bits, field[i], 5, name);
+        }
+        named |= 1u << name;
+        h->read_reg[name] = reg;
+    }
+    return bits;
+}
+
 /* Spike:150 dispatch(): hand the instruction to the model, then vstart = 0.
    reexecute is 0: under linux-user a faulting access leaves by siglongjmp
    and the instruction does not run again. */
-void helper_pytorchsim_coprocessor(CPURISCVState *env, uint32_t bits)
+void helper_pytorchsim_coprocessor(CPURISCVState *env, uint32_t bits,
+                                   uint32_t wide)
 {
     CopContext h = { env, GETPC(), 0, 0, 0, 0 };
     cp_exec_context context = {
@@ -282,6 +329,7 @@ void helper_pytorchsim_coprocessor(CPURISCVState *env, uint32_t bits)
         host_write_mem,
     };
     int vlmul = env->vtype & 0x7;
+    bits = name_registers(&h, bits, wide);
     cp_insn decoded = {
         bits, (uint32_t)env->vl,
         8u << FIELD_EX64(env->vtype, VTYPE, VSEW),

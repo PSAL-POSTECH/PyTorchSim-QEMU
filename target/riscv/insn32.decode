@@ -18,9 +18,9 @@
 
 # Fields:
 %rs3       27:5
-%rs2       20:5
-%rs1       15:5
-%rd        7:5
+%rs2       20:5                 !function=ex_wide_rs2
+%rs1       15:5                 !function=ex_wide_rs1
+%rd        7:5                  !function=ex_wide_rd
 %sh5       20:5
 %sh6       20:6
 

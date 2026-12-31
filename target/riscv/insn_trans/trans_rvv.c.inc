@@ -18,11 +18,11 @@
 #include "tcg/tcg-gvec-desc.h"
 #include "internals.h"
 
-static inline bool is_overlapped(const int8_t astart, int8_t asize,
-                                 const int8_t bstart, int8_t bsize)
+static inline bool is_overlapped(const int astart, int8_t asize,
+                                 const int bstart, int8_t bsize)
 {
-    const int8_t aend = astart + asize;
-    const int8_t bend = bstart + bsize;
+    const int aend = astart + asize;
+    const int bend = bstart + bsize;
 
     return MAX(aend, bend) - MIN(astart, bstart) < asize + bsize;
 }
@@ -136,22 +136,31 @@ static bool require_fp8(DisasContext *s)
  * elements have EEW=1.
  * (Section 5.2)
  */
-static bool require_vm(int vm, int v)
+static bool require_vm_group(DisasContext *s, int vm, int v, int regs)
 {
+    if (s->wide) {
+        return vm != 0 || !is_overlapped(v, regs, s->mask_reg, 1);
+    }
     return (vm != 0 || v != 0);
 }
 
-static bool require_nf(int vd, int nf, int lmul)
+/* For a destination of LMUL registers */
+static bool require_vm(DisasContext *s, int vm, int v)
+{
+    return require_vm_group(s, vm, v, 1 << MAX(s->lmul, 0));
+}
+
+static bool require_nf(DisasContext *s, int vd, int nf, int lmul)
 {
     int size = nf << MAX(lmul, 0);
-    return size <= 8 && vd + size <= 32;
+    return size <= 8 && vd + size <= (s->wide ? RV_VREGS : 32);
 }
 
 /*
  * Vector register should aligned with the passed-in LMUL (EMUL).
  * If LMUL < 0, i.e. fractional LMUL, any vector register is allowed.
  */
-static bool require_align(const int8_t val, const int8_t lmul)
+static bool require_align(const int val, const int8_t lmul)
 {
     return lmul <= 0 || extract32(val, 0, lmul) == 0;
 }
@@ -175,8 +184,8 @@ static bool require_align(const int8_t val, const int8_t lmul)
  * For rule 2, (vd == vs). Caller has to check whether: (vd != vs) before
  * calling this function.
  */
-static bool require_noover(const int8_t dst, const int8_t dst_lmul,
-                           const int8_t src, const int8_t src_lmul)
+static bool require_noover(const int dst, const int8_t dst_lmul,
+                           const int src, const int8_t src_lmul)
 {
     int8_t dst_size = dst_lmul <= 0 ? 1 : 1 << dst_lmul;
     int8_t src_size = src_lmul <= 0 ? 1 : 1 << src_lmul;
@@ -330,6 +339,26 @@ static uint32_t vreg_ofs(DisasContext *s, int reg)
     return offsetof(CPURISCVState, vreg) + reg * s->cfg_ptr->vlenb;
 }
 
+/* offset from env of the mask register a masked insn reads */
+static uint32_t mask_ofs(DisasContext *s)
+{
+    return vreg_ofs(s, s->mask_reg);
+}
+
+/* the address in rs1, and the offset of the widening word */
+static TCGv vreg_base(DisasContext *s, int rs1)
+{
+    TCGv base = get_gpr(s, rs1, EXT_NONE);
+    int32_t offset = sextract32(s->wide, 20, 12);
+
+    if (offset) {
+        TCGv sum = tcg_temp_new();
+        tcg_gen_addi_tl(sum, base, offset);
+        return sum;
+    }
+    return base;
+}
+
 /* check functions */
 
 /*
@@ -349,7 +378,7 @@ static bool vext_check_store(DisasContext *s, int vd, int nf, uint8_t eew)
     int8_t emul = eew - s->sew + s->lmul;
     return (emul >= -3 && emul <= 3) &&
            require_align(vd, emul) &&
-           require_nf(vd, nf, emul);
+           require_nf(s, vd, nf, emul);
 }
 
 /*
@@ -366,7 +395,9 @@ static bool vext_check_store(DisasContext *s, int vd, int nf, uint8_t eew)
 static bool vext_check_load(DisasContext *s, int vd, int nf, int vm,
                             uint8_t eew)
 {
-    return vext_check_store(s, vd, nf, eew) && require_vm(vm, vd);
+    int8_t emul = eew - s->sew + s->lmul;
+    return vext_check_store(s, vd, nf, eew) &&
+           require_vm_group(s, vm, vd, nf << MAX(emul, 0));
 }
 
 /*
@@ -389,7 +420,7 @@ static bool vext_check_st_index(DisasContext *s, int vd, int vs2, int nf,
     bool ret = (emul >= -3 && emul <= 3) &&
                require_align(vs2, emul) &&
                require_align(vd, s->lmul) &&
-               require_nf(vd, nf, s->lmul);
+               require_nf(s, vd, nf, s->lmul);
 
     /*
      * V extension supports all vector load and store instructions,
@@ -422,10 +453,10 @@ static bool vext_check_st_index(DisasContext *s, int vd, int vs2, int nf,
 static bool vext_check_ld_index(DisasContext *s, int vd, int vs2,
                                 int nf, int vm, uint8_t eew)
 {
-    int8_t seg_vd;
+    int seg_vd;
     int8_t emul = eew - s->sew + s->lmul;
     bool ret = vext_check_st_index(s, vd, vs2, nf, eew) &&
-               require_vm(vm, vd);
+               require_vm_group(s, vm, vd, nf << MAX(s->lmul, 0));
 
     /* Each segment register group has to follow overlap rules. */
     for (int i = 0; i < nf; ++i) {
@@ -465,9 +496,12 @@ static bool vext_check_input_eew(DisasContext *s, int vs1, uint8_t eew_vs1,
     int8_t emul_vs1 = eew_vs1 - s->sew + s->lmul;
     int8_t emul_vs2 = eew_vs2 - s->sew + s->lmul;
 
-    /* When vm is 0, vs1 & vs2(EEW!=1) group can't overlap v0 (EEW=1) */
-    if ((vs1 != -1 && !require_vm(vm, vs1)) ||
-        (vs2 != -1 && !require_vm(vm, vs2))) {
+    /* When vm is 0, vs1 & vs2(EEW!=1) group can't overlap the mask (EEW=1) */
+    if (vm == 0 &&
+        ((vs1 != -1 && is_overlapped(vs1, 1 << MAX(emul_vs1, 0),
+                                     s->mask_reg, 1)) ||
+         (vs2 != -1 && is_overlapped(vs2, 1 << MAX(emul_vs2, 0),
+                                     s->mask_reg, 1)))) {
         is_valid = false;
     }
 
@@ -483,7 +517,7 @@ static bool vext_check_input_eew(DisasContext *s, int vs1, uint8_t eew_vs1,
 
 static bool vext_check_ss(DisasContext *s, int vd, int vs, int vm)
 {
-    return require_vm(vm, vd) &&
+    return require_vm(s, vm, vd) &&
            require_align(vd, s->lmul) &&
            require_align(vs, s->lmul) &&
            vext_check_input_eew(s, vs, s->sew, -1, s->sew, vm);
@@ -566,7 +600,7 @@ static bool vext_wide_check_common(DisasContext *s, int vd, int vm)
            (s->sew < MO_64) &&
            ((s->sew + 1) <= (s->cfg_ptr->elen >> 4)) &&
            require_align(vd, s->lmul + 1) &&
-           require_vm(vm, vd);
+           require_vm_group(s, vm, vd, 1 << MAX(s->lmul + 1, 0));
 }
 
 /*
@@ -595,7 +629,7 @@ static bool vext_narrow_check_common(DisasContext *s, int vd, int vs2,
            ((s->sew + 1) <= (s->cfg_ptr->elen >> 4)) &&
            require_align(vs2, s->lmul + 1) &&
            require_align(vd, s->lmul) &&
-           require_vm(vm, vd);
+           require_vm(s, vm, vd);
 }
 
 static bool vext_check_ds(DisasContext *s, int vd, int vs, int vm)
@@ -717,7 +751,7 @@ static bool vext_check_slide(DisasContext *s, int vd, int vs2,
 {
     bool ret = require_align(vs2, s->lmul) &&
                require_align(vd, s->lmul) &&
-               require_vm(vm, vd) &&
+               require_vm(s, vm, vd) &&
                vext_check_input_eew(s, -1, 0, vs2, s->sew, vm);
 
     if (is_over) {
@@ -767,7 +801,7 @@ static bool ldst_us_trans(uint32_t vd, uint32_t rs1, uint32_t data,
 
     dest = tcg_temp_new_ptr();
     mask = tcg_temp_new_ptr();
-    base = get_gpr(s, rs1, EXT_NONE);
+    base = vreg_base(s, rs1);
 
     /*
      * As simd_desc supports at most 2048 bytes, and in this implementation,
@@ -780,7 +814,7 @@ static bool ldst_us_trans(uint32_t vd, uint32_t rs1, uint32_t data,
                                       s->cfg_ptr->vlenb, data));
 
     tcg_gen_addi_ptr(dest, tcg_env, vreg_ofs(s, vd));
-    tcg_gen_addi_ptr(mask, tcg_env, vreg_ofs(s, 0));
+    tcg_gen_addi_ptr(mask, tcg_env, mask_ofs(s));
 
     /*
      * According to the specification
@@ -952,13 +986,13 @@ static bool ldst_stride_trans(uint32_t vd, uint32_t rs1, uint32_t rs2,
 
     dest = tcg_temp_new_ptr();
     mask = tcg_temp_new_ptr();
-    base = get_gpr(s, rs1, EXT_NONE);
+    base = vreg_base(s, rs1);
     stride = get_gpr(s, rs2, EXT_NONE);
     desc = tcg_constant_i32(simd_desc(s->cfg_ptr->vlenb,
                                       s->cfg_ptr->vlenb, data));
 
     tcg_gen_addi_ptr(dest, tcg_env, vreg_ofs(s, vd));
-    tcg_gen_addi_ptr(mask, tcg_env, vreg_ofs(s, 0));
+    tcg_gen_addi_ptr(mask, tcg_env, mask_ofs(s));
 
     mark_vs_dirty(s);
 
@@ -1054,13 +1088,13 @@ static bool ldst_index_trans(uint32_t vd, uint32_t rs1, uint32_t vs2,
     dest = tcg_temp_new_ptr();
     mask = tcg_temp_new_ptr();
     index = tcg_temp_new_ptr();
-    base = get_gpr(s, rs1, EXT_NONE);
+    base = vreg_base(s, rs1);
     desc = tcg_constant_i32(simd_desc(s->cfg_ptr->vlenb,
                                       s->cfg_ptr->vlenb, data));
 
     tcg_gen_addi_ptr(dest, tcg_env, vreg_ofs(s, vd));
     tcg_gen_addi_ptr(index, tcg_env, vreg_ofs(s, vs2));
-    tcg_gen_addi_ptr(mask, tcg_env, vreg_ofs(s, 0));
+    tcg_gen_addi_ptr(mask, tcg_env, mask_ofs(s));
 
     mark_vs_dirty(s);
 
@@ -1190,12 +1224,12 @@ static bool ldff_trans(uint32_t vd, uint32_t rs1, uint32_t data,
 
     dest = tcg_temp_new_ptr();
     mask = tcg_temp_new_ptr();
-    base = get_gpr(s, rs1, EXT_NONE);
+    base = vreg_base(s, rs1);
     desc = tcg_constant_i32(simd_desc(s->cfg_ptr->vlenb,
                                       s->cfg_ptr->vlenb, data));
 
     tcg_gen_addi_ptr(dest, tcg_env, vreg_ofs(s, vd));
-    tcg_gen_addi_ptr(mask, tcg_env, vreg_ofs(s, 0));
+    tcg_gen_addi_ptr(mask, tcg_env, mask_ofs(s));
 
     fn(dest, mask, base, tcg_env, desc);
 
@@ -1275,7 +1309,7 @@ static bool ldst_whole_trans(uint32_t vd, uint32_t rs1, uint32_t nf,
         }
         if (TCG_TARGET_REG_BITS == 64) {
             for (int i = 0; i < size; i += 8) {
-                addr = get_address(s, rs1, i);
+                addr = get_address(s, rs1, i + sextract32(s->wide, 20, 12));
                 if (is_load) {
                     tcg_gen_qemu_ld_i64(t8, addr, s->mem_idx,
                             MO_LE | MO_64 | atomicity);
@@ -1293,7 +1327,7 @@ static bool ldst_whole_trans(uint32_t vd, uint32_t rs1, uint32_t nf,
             }
         } else {
             for (int i = 0; i < size; i += 4) {
-                addr = get_address(s, rs1, i);
+                addr = get_address(s, rs1, i + sextract32(s->wide, 20, 12));
                 if (is_load) {
                     tcg_gen_qemu_ld_i32(t4, addr, s->mem_idx,
                             MO_LE | MO_32 | atomicity);
@@ -1320,7 +1354,7 @@ static bool ldst_whole_trans(uint32_t vd, uint32_t rs1, uint32_t nf,
         dest = tcg_temp_new_ptr();
         desc = tcg_constant_i32(simd_desc(s->cfg_ptr->vlenb,
                         s->cfg_ptr->vlenb, data));
-        base = get_gpr(s, rs1, EXT_NONE);
+        base = vreg_base(s, rs1);
         tcg_gen_addi_ptr(dest, tcg_env, vreg_ofs(s, vd));
         fn(dest, base, tcg_env, desc);
     }
@@ -1410,7 +1444,7 @@ do_opivv_gvec(DisasContext *s, arg_rmrr *a, GVecGen3Fn *gvec_fn,
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);
         data = FIELD_DP32(data, VDATA, VTA, s->vta);
         data = FIELD_DP32(data, VDATA, VMA, s->vma);
-        tcg_gen_gvec_4_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),
+        tcg_gen_gvec_4_ptr(vreg_ofs(s, a->rd), mask_ofs(s),
                            vreg_ofs(s, a->rs1), vreg_ofs(s, a->rs2),
                            tcg_env, s->cfg_ptr->vlenb,
                            s->cfg_ptr->vlenb, data, fn);
@@ -1462,7 +1496,7 @@ static bool opivx_trans(uint32_t vd, uint32_t rs1, uint32_t vs2, uint32_t vm,
 
     tcg_gen_addi_ptr(dest, tcg_env, vreg_ofs(s, vd));
     tcg_gen_addi_ptr(src2, tcg_env, vreg_ofs(s, vs2));
-    tcg_gen_addi_ptr(mask, tcg_env, vreg_ofs(s, 0));
+    tcg_gen_addi_ptr(mask, tcg_env, mask_ofs(s));
 
     fn(dest, mask, src1, src2, tcg_env, desc);
 
@@ -1620,7 +1654,7 @@ static bool opivi_trans(uint32_t vd, uint32_t imm, uint32_t vs2, uint32_t vm,
 
     tcg_gen_addi_ptr(dest, tcg_env, vreg_ofs(s, vd));
     tcg_gen_addi_ptr(src2, tcg_env, vreg_ofs(s, vs2));
-    tcg_gen_addi_ptr(mask, tcg_env, vreg_ofs(s, 0));
+    tcg_gen_addi_ptr(mask, tcg_env, mask_ofs(s));
 
     fn(dest, mask, src1, src2, tcg_env, desc);
 
@@ -1701,7 +1735,7 @@ static bool do_opivv_widen(DisasContext *s, arg_rmrr *a,
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);
         data = FIELD_DP32(data, VDATA, VTA, s->vta);
         data = FIELD_DP32(data, VDATA, VMA, s->vma);
-        tcg_gen_gvec_4_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),
+        tcg_gen_gvec_4_ptr(vreg_ofs(s, a->rd), mask_ofs(s),
                            vreg_ofs(s, a->rs1),
                            vreg_ofs(s, a->rs2),
                            tcg_env, s->cfg_ptr->vlenb,
@@ -1782,7 +1816,7 @@ static bool do_opiwv_widen(DisasContext *s, arg_rmrr *a,
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);
         data = FIELD_DP32(data, VDATA, VTA, s->vta);
         data = FIELD_DP32(data, VDATA, VMA, s->vma);
-        tcg_gen_gvec_4_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),
+        tcg_gen_gvec_4_ptr(vreg_ofs(s, a->rd), mask_ofs(s),
                            vreg_ofs(s, a->rs1),
                            vreg_ofs(s, a->rs2),
                            tcg_env, s->cfg_ptr->vlenb,
@@ -1852,7 +1886,7 @@ static bool opivv_trans(uint32_t vd, uint32_t vs1, uint32_t vs2, uint32_t vm,
     data = FIELD_DP32(data, VDATA, VTA, s->vta);
     data = FIELD_DP32(data, VDATA, VTA_ALL_1S, s->cfg_vta_all_1s);
     data = FIELD_DP32(data, VDATA, VMA, s->vma);
-    tcg_gen_gvec_4_ptr(vreg_ofs(s, vd), vreg_ofs(s, 0), vreg_ofs(s, vs1),
+    tcg_gen_gvec_4_ptr(vreg_ofs(s, vd), mask_ofs(s), vreg_ofs(s, vs1),
                        vreg_ofs(s, vs2), tcg_env, s->cfg_ptr->vlenb,
                        s->cfg_ptr->vlenb, data, fn);
     finalize_rvv_inst(s);
@@ -1882,7 +1916,7 @@ static bool opivv_vadc_check(DisasContext *s, arg_rmrr *a)
 {
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
-           (a->rd != 0) &&
+           require_vm(s, 0, a->rd) &&
            vext_check_sss(s, a->rd, a->rs1, a->rs2, a->vm);
 }
 
@@ -1907,7 +1941,7 @@ static bool opivx_vadc_check(DisasContext *s, arg_rmrr *a)
 {
     return require_rvv(s) &&
            vext_check_isa_ill(s) &&
-           (a->rd != 0) &&
+           require_vm(s, 0, a->rd) &&
            vext_check_ss(s, a->rd, a->rs2, a->vm);
 }
 
@@ -2039,7 +2073,7 @@ static bool trans_##NAME(DisasContext *s, arg_rmrr *a)             \
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);             \
         data = FIELD_DP32(data, VDATA, VTA, s->vta);               \
         data = FIELD_DP32(data, VDATA, VMA, s->vma);               \
-        tcg_gen_gvec_4_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),     \
+        tcg_gen_gvec_4_ptr(vreg_ofs(s, a->rd), mask_ofs(s),     \
                            vreg_ofs(s, a->rs1),                    \
                            vreg_ofs(s, a->rs2), tcg_env,           \
                            s->cfg_ptr->vlenb,                      \
@@ -2509,7 +2543,7 @@ static bool trans_##NAME(DisasContext *s, arg_rmrr *a)             \
         data =                                                     \
             FIELD_DP32(data, VDATA, VTA_ALL_1S, s->cfg_vta_all_1s);\
         data = FIELD_DP32(data, VDATA, VMA, s->vma);               \
-        tcg_gen_gvec_4_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),     \
+        tcg_gen_gvec_4_ptr(vreg_ofs(s, a->rd), mask_ofs(s),     \
                            vreg_ofs(s, a->rs1),                    \
                            vreg_ofs(s, a->rs2), tcg_env,           \
                            s->cfg_ptr->vlenb,                      \
@@ -2544,7 +2578,7 @@ static bool opfvf_trans(uint32_t vd, uint32_t rs1, uint32_t vs2,
 
     tcg_gen_addi_ptr(dest, tcg_env, vreg_ofs(s, vd));
     tcg_gen_addi_ptr(src2, tcg_env, vreg_ofs(s, vs2));
-    tcg_gen_addi_ptr(mask, tcg_env, vreg_ofs(s, 0));
+    tcg_gen_addi_ptr(mask, tcg_env, mask_ofs(s));
 
     /* NaN-box f[rs1] */
     t1 = tcg_temp_new_i64();
@@ -2641,7 +2675,7 @@ static bool trans_##NAME(DisasContext *s, arg_rmrr *a)           \
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);           \
         data = FIELD_DP32(data, VDATA, VTA, s->vta);             \
         data = FIELD_DP32(data, VDATA, VMA, s->vma);             \
-        tcg_gen_gvec_4_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),   \
+        tcg_gen_gvec_4_ptr(vreg_ofs(s, a->rd), mask_ofs(s),   \
                            vreg_ofs(s, a->rs1),                  \
                            vreg_ofs(s, a->rs2), tcg_env,         \
                            s->cfg_ptr->vlenb,                    \
@@ -2727,7 +2761,7 @@ static bool trans_##NAME(DisasContext *s, arg_rmrr *a)             \
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);             \
         data = FIELD_DP32(data, VDATA, VTA, s->vta);               \
         data = FIELD_DP32(data, VDATA, VMA, s->vma);               \
-        tcg_gen_gvec_4_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),     \
+        tcg_gen_gvec_4_ptr(vreg_ofs(s, a->rd), mask_ofs(s),     \
                            vreg_ofs(s, a->rs1),                    \
                            vreg_ofs(s, a->rs2), tcg_env,           \
                            s->cfg_ptr->vlenb,                      \
@@ -2844,7 +2878,7 @@ static bool do_opfv(DisasContext *s, arg_rmr *a,
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);
         data = FIELD_DP32(data, VDATA, VTA, s->vta);
         data = FIELD_DP32(data, VDATA, VMA, s->vma);
-        tcg_gen_gvec_3_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),
+        tcg_gen_gvec_3_ptr(vreg_ofs(s, a->rd), mask_ofs(s),
                            vreg_ofs(s, a->rs2), tcg_env,
                            s->cfg_ptr->vlenb,
                            s->cfg_ptr->vlenb, data, fn);
@@ -3011,7 +3045,7 @@ static bool gen_fp8_cvt(DisasContext *s, arg_rmr *a, gen_helper_gvec_3_ptr *fn)
     data = FIELD_DP32(data, VDATA, LMUL, s->lmul);
     data = FIELD_DP32(data, VDATA, VTA, s->vta);
     data = FIELD_DP32(data, VDATA, VMA, s->vma);
-    tcg_gen_gvec_3_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),
+    tcg_gen_gvec_3_ptr(vreg_ofs(s, a->rd), mask_ofs(s),
                        vreg_ofs(s, a->rs2), tcg_env, s->cfg_ptr->vlenb,
                        s->cfg_ptr->vlenb, data, fn);
     finalize_rvv_inst(s);
@@ -3060,7 +3094,7 @@ static bool trans_##NAME(DisasContext *s, arg_rmr *a)              \
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);             \
         data = FIELD_DP32(data, VDATA, VTA, s->vta);               \
         data = FIELD_DP32(data, VDATA, VMA, s->vma);               \
-        tcg_gen_gvec_3_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),     \
+        tcg_gen_gvec_3_ptr(vreg_ofs(s, a->rd), mask_ofs(s),     \
                            vreg_ofs(s, a->rs2), tcg_env,           \
                            s->cfg_ptr->vlenb,                      \
                            s->cfg_ptr->vlenb, data,                \
@@ -3112,7 +3146,7 @@ static bool trans_##NAME(DisasContext *s, arg_rmr *a)              \
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);             \
         data = FIELD_DP32(data, VDATA, VTA, s->vta);               \
         data = FIELD_DP32(data, VDATA, VMA, s->vma);               \
-        tcg_gen_gvec_3_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),     \
+        tcg_gen_gvec_3_ptr(vreg_ofs(s, a->rd), mask_ofs(s),     \
                            vreg_ofs(s, a->rs2), tcg_env,           \
                            s->cfg_ptr->vlenb,                      \
                            s->cfg_ptr->vlenb, data,                \
@@ -3177,7 +3211,7 @@ static bool trans_##NAME(DisasContext *s, arg_rmr *a)              \
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);             \
         data = FIELD_DP32(data, VDATA, VTA, s->vta);               \
         data = FIELD_DP32(data, VDATA, VMA, s->vma);               \
-        tcg_gen_gvec_3_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),     \
+        tcg_gen_gvec_3_ptr(vreg_ofs(s, a->rd), mask_ofs(s),     \
                            vreg_ofs(s, a->rs2), tcg_env,           \
                            s->cfg_ptr->vlenb,                      \
                            s->cfg_ptr->vlenb, data,                \
@@ -3228,7 +3262,7 @@ static bool trans_##NAME(DisasContext *s, arg_rmr *a)              \
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);             \
         data = FIELD_DP32(data, VDATA, VTA, s->vta);               \
         data = FIELD_DP32(data, VDATA, VMA, s->vma);               \
-        tcg_gen_gvec_3_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),     \
+        tcg_gen_gvec_3_ptr(vreg_ofs(s, a->rd), mask_ofs(s),     \
                            vreg_ofs(s, a->rs2), tcg_env,           \
                            s->cfg_ptr->vlenb,                      \
                            s->cfg_ptr->vlenb, data,                \
@@ -3256,7 +3290,7 @@ static bool opfqv_narrow_check(DisasContext *s, arg_rmr *a)
               (32 <= s->cfg_ptr->elen) &&
               require_align(a->rs2, s->lmul + 2) &&
               require_align(a->rd, s->lmul) &&
-              require_vm(a->vm, a->rd);
+              require_vm(s, a->vm, a->rd);
 
     if (ok && a->rd != a->rs2) {
         ok = require_noover(a->rd, s->lmul, a->rs2, s->lmul + 2);
@@ -3345,7 +3379,7 @@ static bool trans_##NAME(DisasContext *s, arg_r *a)                \
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);             \
         data =                                                     \
             FIELD_DP32(data, VDATA, VTA_ALL_1S, s->cfg_vta_all_1s);\
-        tcg_gen_gvec_4_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),     \
+        tcg_gen_gvec_4_ptr(vreg_ofs(s, a->rd), mask_ofs(s),     \
                            vreg_ofs(s, a->rs1),                    \
                            vreg_ofs(s, a->rs2), tcg_env,           \
                            s->cfg_ptr->vlenb,                      \
@@ -3386,7 +3420,7 @@ static bool trans_vcpop_m(DisasContext *s, arg_rmr *a)
                                           s->cfg_ptr->vlenb, data));
 
         tcg_gen_addi_ptr(src2, tcg_env, vreg_ofs(s, a->rs2));
-        tcg_gen_addi_ptr(mask, tcg_env, vreg_ofs(s, 0));
+        tcg_gen_addi_ptr(mask, tcg_env, mask_ofs(s));
 
         gen_helper_vcpop_m(dst, mask, src2, tcg_env, desc);
         gen_set_gpr(s, a->rd, dst);
@@ -3416,7 +3450,7 @@ static bool trans_vfirst_m(DisasContext *s, arg_rmr *a)
                                           s->cfg_ptr->vlenb, data));
 
         tcg_gen_addi_ptr(src2, tcg_env, vreg_ofs(s, a->rs2));
-        tcg_gen_addi_ptr(mask, tcg_env, vreg_ofs(s, 0));
+        tcg_gen_addi_ptr(mask, tcg_env, mask_ofs(s));
 
         gen_helper_vfirst_m(dst, mask, src2, tcg_env, desc);
         gen_set_gpr(s, a->rd, dst);
@@ -3435,7 +3469,7 @@ static bool trans_##NAME(DisasContext *s, arg_rmr *a)              \
 {                                                                  \
     if (require_rvv(s) &&                                          \
         vext_check_isa_ill(s) &&                                   \
-        require_vm(a->vm, a->rd) &&                                \
+        require_vm_group(s, a->vm, a->rd, 1) &&                    \
         (a->rd != a->rs2) &&                                       \
         s->vstart_eq_zero) {                                       \
         uint32_t data = 0;                                         \
@@ -3448,7 +3482,7 @@ static bool trans_##NAME(DisasContext *s, arg_rmr *a)              \
         data = FIELD_DP32(data, VDATA, VMA, s->vma);               \
         data = FIELD_DP32(data, VDATA, ALL_LANES, s->multi_lane);  \
         tcg_gen_gvec_3_ptr(vreg_ofs(s, a->rd),                     \
-                           vreg_ofs(s, 0), vreg_ofs(s, a->rs2),    \
+                           mask_ofs(s), vreg_ofs(s, a->rs2),    \
                            tcg_env, s->cfg_ptr->vlenb,             \
                            s->cfg_ptr->vlenb,                      \
                            data, fn);                              \
@@ -3474,7 +3508,7 @@ static bool trans_viota_m(DisasContext *s, arg_viota_m *a)
     if (require_rvv(s) &&
         vext_check_isa_ill(s) &&
         !is_overlapped(a->rd, 1 << MAX(s->lmul, 0), a->rs2, 1) &&
-        require_vm(a->vm, a->rd) &&
+        require_vm(s, a->vm, a->rd) &&
         require_align(a->rd, s->lmul) &&
         s->vstart_eq_zero) {
         uint32_t data = 0;
@@ -3488,7 +3522,7 @@ static bool trans_viota_m(DisasContext *s, arg_viota_m *a)
             gen_helper_viota_m_b, gen_helper_viota_m_h,
             gen_helper_viota_m_w, gen_helper_viota_m_d,
         };
-        tcg_gen_gvec_3_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),
+        tcg_gen_gvec_3_ptr(vreg_ofs(s, a->rd), mask_ofs(s),
                            vreg_ofs(s, a->rs2), tcg_env,
                            s->cfg_ptr->vlenb,
                            s->cfg_ptr->vlenb, data, fns[s->sew]);
@@ -3504,7 +3538,7 @@ static bool trans_vid_v(DisasContext *s, arg_vid_v *a)
     if (require_rvv(s) &&
         vext_check_isa_ill(s) &&
         require_align(a->rd, s->lmul) &&
-        require_vm(a->vm, a->rd)) {
+        require_vm(s, a->vm, a->rd)) {
         uint32_t data = 0;
 
         data = FIELD_DP32(data, VDATA, VM, a->vm);
@@ -3516,7 +3550,7 @@ static bool trans_vid_v(DisasContext *s, arg_vid_v *a)
             gen_helper_vid_v_b, gen_helper_vid_v_h,
             gen_helper_vid_v_w, gen_helper_vid_v_d,
         };
-        tcg_gen_gvec_2_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),
+        tcg_gen_gvec_2_ptr(vreg_ofs(s, a->rd), mask_ofs(s),
                            tcg_env, s->cfg_ptr->vlenb,
                            s->cfg_ptr->vlenb,
                            data, fns[s->sew]);
@@ -3839,7 +3873,7 @@ static bool vrgather_vv_check(DisasContext *s, arg_rmrr *a)
            require_align(a->rs1, s->lmul) &&
            require_align(a->rs2, s->lmul) &&
            (a->rd != a->rs2 && a->rd != a->rs1) &&
-           require_vm(a->vm, a->rd);
+           require_vm(s, a->vm, a->rd);
 }
 
 static bool vrgatherei16_vv_check(DisasContext *s, arg_rmrr *a)
@@ -3857,7 +3891,7 @@ static bool vrgatherei16_vv_check(DisasContext *s, arg_rmrr *a)
                           a->rs1, 1 << MAX(emul, 0)) &&
            !is_overlapped(a->rd, 1 << MAX(s->lmul, 0),
                           a->rs2, 1 << MAX(s->lmul, 0)) &&
-           require_vm(a->vm, a->rd);
+           require_vm(s, a->vm, a->rd);
 }
 
 GEN_OPIVV_TRANS(vrgather_vv, vrgather_vv_check)
@@ -3871,7 +3905,7 @@ static bool vrgather_vx_check(DisasContext *s, arg_rmrr *a)
            require_align(a->rd, s->lmul) &&
            require_align(a->rs2, s->lmul) &&
            (a->rd != a->rs2) &&
-           require_vm(a->vm, a->rd);
+           require_vm(s, a->vm, a->rd);
 }
 
 /* vrgather.vx vd, vs2, rs1, vm # vd[i] = (x[rs1] >= VLMAX) ? 0 : vs2[rs1] */
@@ -3961,7 +3995,7 @@ static bool trans_vcompress_vm(DisasContext *s, arg_r *a)
 
         data = FIELD_DP32(data, VDATA, LMUL, s->lmul);
         data = FIELD_DP32(data, VDATA, VTA, s->vta);
-        tcg_gen_gvec_4_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),
+        tcg_gen_gvec_4_ptr(vreg_ofs(s, a->rd), mask_ofs(s),
                            vreg_ofs(s, a->rs1), vreg_ofs(s, a->rs2),
                            tcg_env, s->cfg_ptr->vlenb,
                            s->cfg_ptr->vlenb, data,
@@ -4012,9 +4046,9 @@ static bool int_ext_check(DisasContext *s, arg_rmr *a, uint8_t div)
         (a->rd != a->rs2) &&
         require_align(a->rd, s->lmul) &&
         require_align(a->rs2, s->lmul - div) &&
-        require_vm(a->vm, a->rd) &&
+        require_vm(s, a->vm, a->rd) &&
         require_noover(a->rd, s->lmul, a->rs2, s->lmul - div) &&
-        vext_check_input_eew(s, -1, 0, a->rs2, s->sew, a->vm);
+        vext_check_input_eew(s, -1, 0, a->rs2, s->sew - div, a->vm);
 
     return ret;
 }
@@ -4061,7 +4095,7 @@ static bool int_ext_op(DisasContext *s, arg_rmr *a, uint8_t seq)
     data = FIELD_DP32(data, VDATA, VTA, s->vta);
     data = FIELD_DP32(data, VDATA, VMA, s->vma);
 
-    tcg_gen_gvec_3_ptr(vreg_ofs(s, a->rd), vreg_ofs(s, 0),
+    tcg_gen_gvec_3_ptr(vreg_ofs(s, a->rd), mask_ofs(s),
                        vreg_ofs(s, a->rs2), tcg_env,
                        s->cfg_ptr->vlenb,
                        s->cfg_ptr->vlenb, data, fn);
