@@ -1446,7 +1446,7 @@ static void decode_opc(CPURISCVState *env, DisasContext *ctx)
     }
     ctx->ol = ctx->xl;
 
-    ctx->cur_insn_len = insn_len((uint16_t)opcode);
+    ctx->cur_insn_len = insn_len(ctx->cfg_ptr, (uint16_t)opcode);
     if (!insn_keeps_tb_state(opcode, ctx->cur_insn_len)) {
         ctx->tb_state_kept = false;
     }
@@ -1641,7 +1641,7 @@ static void riscv_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
             if (page_ofs > TARGET_PAGE_SIZE - MAX_INSN_LEN) {
                 uint16_t next_insn =
                     translator_lduw(env, &ctx->base, ctx->base.pc_next);
-                int len = insn_len(next_insn);
+                int len = insn_len(ctx->cfg_ptr, next_insn);
 
                 if (!translator_is_same_page(&ctx->base, ctx->base.pc_next + len - 1)) {
                     ctx->base.is_jmp = DISAS_TOO_MANY;

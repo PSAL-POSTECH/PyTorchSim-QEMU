@@ -149,6 +149,7 @@ BOOL_FIELD(ext_xtheadmemidx)
 BOOL_FIELD(ext_xtheadmempair)
 BOOL_FIELD(ext_xtheadsync)
 BOOL_FIELD(ext_XVentanaCondOps)
+BOOL_FIELD(ext_xwideregfile)
 
 BOOL_FIELD(mmu)
 BOOL_FIELD(pmp)
